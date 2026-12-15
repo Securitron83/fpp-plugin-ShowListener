@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1f">
+<title>Show Listener – Display</title>
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { --bg1:#16213e; --bg2:#0a0f1f; --cyan:#00e5ff; --purple:#7c4dff; --pink:#ff2d95; --text:#e8ecf8; --dim:#8a93b0; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; min-height:100%; }
+  body { font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text);
+         background:radial-gradient(circle at 50% 0%, var(--bg1), var(--bg2) 70%); background-attachment:fixed; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 14px; }
+  header img { width:34px; height:34px; border-radius:8px; }
+  header .t { font-weight:600; }
+  header .h { color:var(--dim); font-size:.8rem; }
+  header a { margin-left:auto; color:var(--dim); font-size:.8rem; }
+  #stage { display:flex; justify-content:center; padding:0 8px; }
+  #vd { display:block; background:#000 center / 100% 100% no-repeat; border-radius:6px; max-width:100%; }
+  #msg { text-align:center; color:var(--dim); padding:40px 16px; display:none; }
+  .bar { max-width:900px; margin:12px auto 0; padding:0 14px 20px; display:grid;
+         grid-template-columns:auto 1fr; gap:10px 14px; align-items:center; }
+  .play { width:60px; height:60px; border-radius:50%; border:none; cursor:pointer; grid-row:span 2;
+          background:linear-gradient(135deg,var(--cyan),var(--purple) 55%,var(--pink));
+          box-shadow:0 0 24px rgba(124,77,255,.45); display:flex; align-items:center; justify-content:center;
+          -webkit-tap-highlight-color:transparent; }
+  .play svg { width:26px; height:26px; fill:#fff; }
+  .now .title { font-weight:600; word-break:break-word; }
+  .now .meta, .state { font-size:.85rem; color:var(--dim); }
+  .state.live { color:var(--cyan); }
+  .state.err { color:var(--pink); }
+  .sliders { grid-column:1 / -1; display:grid; grid-template-columns:auto 1fr auto; gap:8px 10px; align-items:center;
+             font-size:.85rem; color:var(--dim); }
+  input[type=range] { width:100%; accent-color:var(--purple); }
+  .btn { background:rgba(255,255,255,.08); color:var(--text); border:1px solid rgba(255,255,255,.14);
+         border-radius:999px; padding:5px 12px; font-size:.8rem; cursor:pointer; }
+  .foot { grid-column:1 / -1; font-size:.75rem; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <img src="icon.png" alt="">
+  <div><div class="t">Show Listener</div><div class="h" id="host"></div></div>
+  <a id="audioOnly" href="./">Audio only</a>
+</header>
+
+<div id="stage"><canvas id="vd" width="320" height="180"></canvas></div>
+<div id="msg"></div>
+
+<div class="bar">
+  <button class="play" id="play" aria-label="Play">
+    <svg id="icoPlay" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+    <svg id="icoStop" viewBox="0 0 24 24" style="display:none"><path d="M6 6h12v12H6z"/></svg>
+  </button>
+  <div class="now"><span class="title" id="title">&mdash;</span> <span class="meta" id="meta"></span></div>
+  <div class="state" id="state">Lights are live. Tap play to hear the show; the lights will wait for the sound.</div>
+  <div class="sliders">
+    <span>Volume</span><input type="range" id="vol" min="0" max="1" step="0.01" value="1"><span></span>
+    <span>Sync</span><input type="range" id="nudge" min="-0.6" max="0.6" step="0.01" value="0" title="Move the lights earlier or later than the sound">
+    <button class="btn" id="nudgeReset">0 ms</button>
+  </div>
+  <div class="foot" id="foot"></div>
+</div>
+
+<audio id="audio" preload="none"></audio>
+
+<script>
+(function () {
+  'use strict';
+  var key = new URLSearchParams(location.search).get('key') || '';
+  function u(path, extra) {
+    var p = [];
+    if (key) p.push('key=' + encodeURIComponent(key));
+    if (extra) p.push(extra);
+    return path + (p.length ? '?' + p.join('&') : '');
+  }
+  document.getElementById('audioOnly').href = u('./');
+
+  // ---------- clock: server time, as seen from here ----------
+  var clockSamples = [], offset = 0; // serverTime = Date.now()/1000 + offset
+  function serverNow() { return Date.now() / 1000 + offset; }
+
+  // ---------- canvas + layout ----------
+  var canvas = document.getElementById('vd'), ctx = canvas.getContext('2d');
+  var layout = null, pix = {}, keys = [], scale = 1, dpr = 1;
+
+  function sizeCanvas() {
+    if (!layout || !layout.width) return;
+    var maxW = Math.min(window.innerWidth - 16, 1400);
+    var maxH = Math.max(160, window.innerHeight * 0.68);
+    var w = maxW, h = w * layout.height / layout.width;
+    if (h > maxH) { h = maxH; w = h * layout.width / layout.height; }
+    dpr = window.devicePixelRatio || 1;
+    canvas.style.width = Math.round(w) + 'px';
+    canvas.style.height = Math.round(h) + 'px';
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    scale = canvas.width / layout.width;
+    // FPP sizes dots for its ~1024px wide canvas; keep the same look at any size.
+    var dotScale = (w / 1024) * dpr;
+    pix = {};
+    for (var i = 0; i < layout.pixels.length; i++) {
+      var p = layout.pixels[i];
+      pix[p[0]] = { x: p[1] * scale, y: p[2] * scale, r: Math.max(1.0 * dpr, (p[3] / 2) * dotScale) };
+    }
+    keys = Object.keys(pix);
+    resync(); // redraw everything from the server's history
+  }
+
+  function fillKeys(color, list) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (var i = 0; i < list.length; i++) {
+      var s = pix[list[i]];
+      if (!s) continue;
+      if (s.r < 1.2) { ctx.rect(s.x - s.r, s.y - s.r, s.r * 2, s.r * 2); }
+      else { ctx.moveTo(s.x + s.r, s.y); ctx.arc(s.x, s.y, s.r, 0, 6.2832); }
+    }
+    ctx.fill();
+  }
+  function clearPixels() { ctx.clearRect(0, 0, canvas.width, canvas.height); fillKeys('#000', keys); }
+  var hex = {}, B64 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/';
+  for (var i = 0; i < 64; i++) hex[B64[i]] = ('0' + (i << 2).toString(16)).slice(-2);
+  function applyPayload(payload) {
+    if (!payload) return;
+    var groups = payload.split('|');
+    for (var g = 0; g < groups.length; g++) {
+      var c = groups[g], colon = c.indexOf(':');
+      if (colon !== 3) continue;
+      fillKeys('#' + hex[c[0]] + hex[c[1]] + hex[c[2]], c.substring(4).split(';'));
+    }
+  }
+
+  // ---------- frames from the server, drawn on a delay ----------
+  var events = [], es = null, lastApplied = 0, lastFrameAt = 0;
+  function openEvents() {
+    if (es) es.close();
+    events = []; lastApplied = 0;
+    es = new EventSource(u('vd/events'));
+    es.onmessage = function (m) {
+      var d = m.data, sp1 = d.indexOf(' '), sp2 = d.indexOf(' ', sp1 + 1);
+      var t = parseFloat(sp2 < 0 ? d.substring(sp1 + 1) : d.substring(sp1 + 1, sp2));
+      events.push({ type: d[0], t: t, p: sp2 < 0 ? '' : d.substring(sp2 + 1) });
+      lastFrameAt = Date.now();
+      if (events.length > 4000) events.splice(0, events.length - 4000);
+    };
+  }
+  function resync() { if (layout && !document.hidden) openEvents(); }
+
+  var delay = 0, delayTarget = 0, nudge = 0;
+  function render() {
+    requestAnimationFrame(render);
+    updateDelay();
+    var renderT = serverNow() - delay - nudge;
+    // The view jumped back in time (audio just started, or sync moved the
+    // lights later): replay from the server's history to the right moment.
+    if (lastApplied && renderT < lastApplied - 0.35) { resync(); return; }
+    var n = 0;
+    while (n < events.length && events[n].t <= renderT) {
+      var e = events[n++];
+      if (e.type === 'S' || e.type === 'R') clearPixels();
+      if (e.type !== 'R') applyPayload(e.p);
+      lastApplied = e.t;
+    }
+    if (n) events.splice(0, n);
+  }
+
+  // ---------- audio ----------
+  var audio = document.getElementById('audio'), playBtn = document.getElementById('play');
+  var stateEl = document.getElementById('state');
+  var wantPlay = false, sid = '', streamStart = null, retryTimer = null, retries = 0;
+  function setState(t, cls) { stateEl.textContent = t; stateEl.className = 'state ' + (cls || ''); }
+  function setButton(on) {
+    document.getElementById('icoPlay').style.display = on ? 'none' : '';
+    document.getElementById('icoStop').style.display = on ? '' : 'none';
+    playBtn.setAttribute('aria-label', on ? 'Stop' : 'Play');
+  }
+  function newSid() {
+    var a = new Uint8Array(8); crypto.getRandomValues(a);
+    return Array.from(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+  function start() {
+    wantPlay = true; clearTimeout(retryTimer); setButton(true);
+    setState('Connecting…');
+    sid = newSid(); streamStart = null;
+    audio.src = u('stream.mp3', 'sid=' + sid);
+    var p = audio.play();
+    if (p && p.catch) p.catch(function (e) { if (e && e.name === 'NotAllowedError') { stop(); setState('Tap play to start audio'); } });
+    setTimeout(syncNow, 400);
+  }
+  function stop() {
+    wantPlay = false; clearTimeout(retryTimer);
+    audio.pause(); audio.removeAttribute('src'); audio.load();
+    sid = ''; streamStart = null; setButton(false);
+    setState('Stopped. Lights are live.');
+  }
+  function retry(why) {
+    if (!wantPlay) return;
+    streamStart = null;
+    clearTimeout(retryTimer);
+    setState(why + ' – reconnecting…', 'err');
+    retryTimer = setTimeout(start, Math.min(10, 1 + retries++) * 1000);
+  }
+  playBtn.onclick = function () { wantPlay ? stop() : start(); };
+  audio.addEventListener('playing', function () { retries = 0; });
+  audio.addEventListener('error', function () { retry('Audio connection lost'); });
+  audio.addEventListener('ended', function () { retry('Audio ended'); });
+  var lastCT = 0, stall = 0;
+  setInterval(function () {
+    if (!wantPlay || audio.paused) { stall = 0; return; }
+    if (audio.currentTime === lastCT) { if (++stall >= 8) { stall = 0; retry('Audio stalled'); } } else stall = 0;
+    lastCT = audio.currentTime;
+  }, 1000);
+
+  // Which moment of the show the speaker is playing, in server time, and so
+  // how far the lights have to wait.
+  function updateDelay() {
+    var playing = wantPlay && streamStart !== null && !audio.paused && audio.readyState >= 3;
+    if (playing) {
+      var raw = serverNow() - (streamStart + audio.currentTime);
+      delayTarget = Math.max(0, Math.min(7.5, raw));
+      // currentTime moves in steps on some browsers: follow it smoothly, but
+      // jump when it really moves (rebuffering, reconnect).
+      if (Math.abs(delayTarget - delay) > 0.25) delay = delayTarget;
+      else delay += (delayTarget - delay) * 0.03;
+    } else {
+      delay = 0;
+    }
+  }
+  setInterval(function () {
+    if (!wantPlay) return;
+    if (streamStart === null) { setState('Connecting…'); return; }
+    if (audio.readyState < 3 || audio.paused) { setState('Buffering…'); return; }
+    setState('● Live · lights delayed ' + (delay + nudge).toFixed(1) + ' s to match the sound', 'live');
+  }, 500);
+
+  function syncNow() {
+    var t0 = Date.now();
+    fetch(u('sync', sid ? 'sid=' + sid : ''), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
+      var t1 = Date.now(), rtt = t1 - t0;
+      clockSamples.push({ rtt: rtt, off: s.now - (t0 + t1) / 2000 });
+      if (clockSamples.length > 8) clockSamples.shift();
+      var best = clockSamples.reduce(function (a, b) { return b.rtt < a.rtt ? b : a; });
+      offset = best.off;
+      if (sid && s.start != null) streamStart = s.start;
+    }).catch(function () {});
+  }
+  setInterval(syncNow, 2000);
+  syncNow();
+
+  // ---------- controls ----------
+  var vol = document.getElementById('vol'), nudgeEl = document.getElementById('nudge');
+  vol.value = localStorage.getItem('slVol') || 1; audio.volume = vol.value;
+  vol.oninput = function () { audio.volume = vol.value; localStorage.setItem('slVol', vol.value); };
+  function showNudge() {
+    var ms = Math.round(nudge * 1000);
+    document.getElementById('nudgeReset').textContent = (ms > 0 ? '+' : '') + ms + ' ms';
+    nudgeEl.title = ms === 0 ? 'Lights exactly on the sound' : (ms > 0 ? 'Lights ' + ms + ' ms later' : 'Lights ' + (-ms) + ' ms earlier');
+  }
+  nudge = parseFloat(localStorage.getItem('slNudge') || '0') || 0; nudgeEl.value = nudge; showNudge();
+  nudgeEl.oninput = function () { nudge = parseFloat(nudgeEl.value); localStorage.setItem('slNudge', nudge); showNudge(); };
+  document.getElementById('nudgeReset').onclick = function () { nudge = 0; nudgeEl.value = 0; localStorage.setItem('slNudge', 0); showNudge(); };
+
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.setActionHandler('play', start);
+    navigator.mediaSession.setActionHandler('pause', stop);
+  }
+
+  // A hidden tab draws nothing, so drop the feed rather than queue it.
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { if (es) { es.close(); es = null; } events = []; }
+    else resync();
+  });
+  window.addEventListener('resize', function () { clearTimeout(window._rz); window._rz = setTimeout(sizeCanvas, 200); });
+
+  // ---------- status ----------
+  function poll() {
+    fetch(u('status'), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
+      document.getElementById('host').textContent = s.host || '';
+      var playing = s.fppd && s.state && s.state !== 'idle';
+      document.getElementById('title').textContent = !s.fppd ? 'FPP is not running' : (playing ? (s.title || '(no media)') : 'Nothing playing');
+      document.getElementById('meta').textContent = playing ? [s.playlist, s.elapsed && (s.elapsed + (s.remaining ? ' / -' + s.remaining : ''))].filter(Boolean).join(' · ') : '';
+      var d = s.display || {}, st = s.stream || {};
+      var bits = [st.bitrate + ' kbps MP3'];
+      if (st.listeners) bits.push(st.listeners + ' listening');
+      if (d.error && !d.connected) bits.push('Virtual Display feed: ' + d.error);
+      else if (es && Date.now() - lastFrameAt > 5000) bits.push('no light data from FPP');
+      document.getElementById('foot').textContent = bits.join(' · ');
+    }).catch(function () {});
+  }
+  poll(); setInterval(poll, 2000);
+
+  // ---------- start ----------
+  fetch(u('vd/layout'), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (l) {
+    if (!l.pixels || !l.pixels.length) {
+      var m = document.getElementById('msg');
+      m.style.display = 'block';
+      m.textContent = (l.error || 'The Virtual Display has no pixels.') +
+        ' In FPP, set up an HTTP Virtual Display output (Input/Output Setup → Channel Outputs → Other) and its layout.';
+      canvas.style.display = 'none';
+      return;
+    }
+    layout = l;
+    if (l.background) canvas.style.backgroundImage = 'url("' + u('vd/background.jpg') + '")';
+    sizeCanvas();
+    requestAnimationFrame(render);
+  }).catch(function () { setState('Could not load the Virtual Display layout', 'err'); });
+})();
+</script>
+</body>
+</html>

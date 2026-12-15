@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1f">
+<title>Show Listener</title>
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { --bg1:#16213e; --bg2:#0a0f1f; --cyan:#00e5ff; --purple:#7c4dff; --pink:#ff2d95; --text:#e8ecf8; --dim:#8a93b0; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; }
+  body { font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text);
+         background:radial-gradient(circle at 50% 20%, var(--bg1), var(--bg2) 70%); background-attachment:fixed;
+         display:flex; align-items:center; justify-content:center; padding:24px; }
+  .card { width:100%; max-width:420px; text-align:center; }
+  .logo { width:72px; height:72px; border-radius:16px; }
+  h1 { font-size:1.15rem; font-weight:600; margin:.6em 0 0; letter-spacing:.02em; }
+  .host { color:var(--dim); font-size:.85rem; min-height:1.2em; }
+  .play { margin:28px auto 18px; width:148px; height:148px; border-radius:50%; border:none; cursor:pointer;
+          background:linear-gradient(135deg,var(--cyan),var(--purple) 55%,var(--pink)); color:#fff;
+          box-shadow:0 0 36px rgba(124,77,255,.45); display:flex; align-items:center; justify-content:center;
+          transition:transform .12s; -webkit-tap-highlight-color:transparent; }
+  .play:active { transform:scale(.96); }
+  .play svg { width:58px; height:58px; fill:#fff; }
+  .play.on { animation:glow 2.4s ease-in-out infinite; }
+  @keyframes glow { 50% { box-shadow:0 0 60px rgba(255,45,149,.55); } }
+  .state { font-size:.9rem; color:var(--dim); min-height:1.3em; }
+  .state.live { color:var(--cyan); }
+  .state.err { color:var(--pink); }
+  .now { margin:22px 0 10px; padding:14px 16px; border-radius:14px; background:rgba(255,255,255,.05);
+         border:1px solid rgba(255,255,255,.08); text-align:left; }
+  .now .lbl { font-size:.7rem; text-transform:uppercase; letter-spacing:.1em; color:var(--dim); }
+  .now .title { font-size:1.05rem; font-weight:600; margin:.2em 0; word-break:break-word; }
+  .now .meta { font-size:.85rem; color:var(--dim); }
+  .row { display:flex; gap:10px; align-items:center; justify-content:center; margin-top:14px; }
+  input[type=range] { flex:1; accent-color:var(--purple); }
+  .btn { background:rgba(255,255,255,.08); color:var(--text); border:1px solid rgba(255,255,255,.14);
+         border-radius:999px; padding:8px 16px; font-size:.85rem; cursor:pointer; }
+  .foot { margin-top:20px; font-size:.75rem; color:var(--dim); }
+  .foot a { color:var(--dim); }
+</style>
+</head>
+<body>
+<div class="card">
+  <img class="logo" src="icon.png" alt="">
+  <h1>Show Listener</h1>
+  <div class="host" id="host"></div>
+
+  <button class="play" id="play" aria-label="Play">
+    <svg id="icoPlay" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+    <svg id="icoStop" viewBox="0 0 24 24" style="display:none"><path d="M6 6h12v12H6z"/></svg>
+  </button>
+  <div class="state" id="state">Tap to listen</div>
+
+  <div class="now">
+    <div class="lbl">Now playing</div>
+    <div class="title" id="title">&mdash;</div>
+    <div class="meta" id="meta"></div>
+  </div>
+
+  <div class="row">
+    <span aria-hidden="true">🔈</span>
+    <input type="range" id="vol" min="0" max="1" step="0.01" value="1" aria-label="Volume">
+    <button class="btn" id="live" title="Drop the buffer and jump to what's playing right now">Jump to live</button>
+  </div>
+
+  <div class="foot" id="foot"></div>
+</div>
+
+<audio id="audio" preload="none"></audio>
+
+<script>
+(function () {
+  var key = new URLSearchParams(location.search).get('key') || '';
+  var q = key ? '?key=' + encodeURIComponent(key) : '';
+  var audio = document.getElementById('audio');
+  var playBtn = document.getElementById('play');
+  var stateEl = document.getElementById('state');
+  var wantPlay = false, retryTimer = null, retries = 0, lastTime = 0, stallCount = 0;
+
+  function setState(text, cls) { stateEl.textContent = text; stateEl.className = 'state ' + (cls || ''); }
+  function setButton(on) {
+    playBtn.classList.toggle('on', on);
+    document.getElementById('icoPlay').style.display = on ? 'none' : '';
+    document.getElementById('icoStop').style.display = on ? '' : 'none';
+    playBtn.setAttribute('aria-label', on ? 'Stop' : 'Play');
+  }
+
+  function start() {
+    wantPlay = true;
+    clearTimeout(retryTimer);
+    setButton(true);
+    setState('Connecting…');
+    // A fresh URL each time so the browser never replays an old buffer.
+    audio.src = 'stream.mp3' + q + (q ? '&' : '?') + 't=' + Date.now();
+    var p = audio.play();
+    if (p && p.catch) p.catch(function (e) {
+      if (e && e.name === 'NotAllowedError') { stop(); setState('Tap play to start audio'); }
+    });
+  }
+
+  function stop() {
+    wantPlay = false;
+    clearTimeout(retryTimer);
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    setButton(false);
+    setState('Stopped');
+  }
+
+  function retry(why) {
+    if (!wantPlay) return;
+    clearTimeout(retryTimer);
+    var wait = Math.min(10, 1 + retries++) * 1000;
+    setState(why + ' – reconnecting…', 'err');
+    retryTimer = setTimeout(start, wait);
+  }
+
+  playBtn.onclick = function () { wantPlay ? stop() : start(); };
+  document.getElementById('live').onclick = start;
+  var vol = document.getElementById('vol');
+  vol.value = localStorage.getItem('slVol') || 1;
+  audio.volume = vol.value;
+  vol.oninput = function () { audio.volume = vol.value; localStorage.setItem('slVol', vol.value); };
+
+  audio.addEventListener('playing', function () { retries = 0; setState('● Live', 'live'); });
+  audio.addEventListener('waiting', function () { if (wantPlay) setState('Buffering…'); });
+  audio.addEventListener('error', function () { retry('Connection lost'); });
+  audio.addEventListener('ended', function () { retry('Stream ended'); });
+
+  // Some browsers stall silently on a dropped connection; watch the clock.
+  setInterval(function () {
+    if (!wantPlay || audio.paused) { stallCount = 0; return; }
+    if (audio.currentTime === lastTime) { if (++stallCount >= 8) { stallCount = 0; retry('Stalled'); } }
+    else stallCount = 0;
+    lastTime = audio.currentTime;
+  }, 1000);
+
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.setActionHandler('play', start);
+    navigator.mediaSession.setActionHandler('pause', stop);
+    navigator.mediaSession.setActionHandler('stop', stop);
+  }
+
+  function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : s; return d.innerHTML; }
+  function poll() {
+    fetch('status' + q, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
+      document.getElementById('host').textContent = s.host || '';
+      if (!s.fppd) {
+        document.getElementById('title').textContent = '—';
+        document.getElementById('meta').textContent = 'FPP is not running';
+      } else {
+        var playing = s.state && s.state !== 'idle';
+        var title = playing ? (s.title || '(no media)') : 'Nothing playing';
+        document.getElementById('title').textContent = title;
+        var meta = [];
+        if (playing && s.playlist) meta.push(s.playlist);
+        if (playing && s.elapsed) meta.push(s.elapsed + (s.remaining ? ' / -' + s.remaining : ''));
+        if (s.state && s.state !== 'playing') meta.push(s.state);
+        document.getElementById('meta').textContent = meta.join(' · ');
+        if ('mediaSession' in navigator && window.MediaMetadata) {
+          navigator.mediaSession.metadata = new MediaMetadata({ title: title, artist: s.playlist || 'FPP',
+            album: s.host || 'Show', artwork: [{ src: 'icon.png', sizes: '256x256', type: 'image/png' }] });
+        }
+      }
+      var st = s.stream || {};
+      document.getElementById('foot').innerHTML = esc(st.bitrate + ' kbps MP3') +
+        (st.listeners ? ' · ' + esc(st.listeners) + ' listening' : '') +
+        ' · <a href="stream.mp3' + esc(q) + '">direct stream link</a>' +
+        ' · <a href="display' + esc(q) + '">watch the Virtual Display with sound</a>';
+    }).catch(function () {});
+  }
+  poll();
+  setInterval(poll, 2000);
+})();
+</script>
+</body>
+</html>

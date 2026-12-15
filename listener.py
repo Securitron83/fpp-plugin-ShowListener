@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Show Listener: streams FPP's show audio to a web browser as MP3.
+
+No outside server. This daemon runs on the FPP itself, captures whatever
+FPP is sending to its default PipeWire audio output (the "monitor" of that
+output, so FPP's volume slider doesn't change what you hear here), encodes
+it to MP3 with GStreamer, and serves it on its own port:
+
+    http://<fpp>:<port>/             listener page (works on a phone)
+    http://<fpp>:<port>/stream.mp3   the audio itself (VLC, etc. can play it)
+    http://<fpp>:<port>/status       now-playing info, JSON
+
+It uses its own port so that, if you forward one port for remote testing,
+only the audio is exposed and not FPP's admin UI.
+
+Settings come from FPP's plugin config file. When that file changes this
+process exits and systemd restarts it with the new settings.
+"""
+
+import collections
+import hmac
+import secrets
+import json
+import logging
+import logging.handlers
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PLUGIN = "fpp-plugin-ShowListener"
+HERE = os.path.dirname(os.path.abspath(__file__))
+MEDIADIR = os.environ.get("MEDIADIR", "/home/fpp/media")
+CONFIG_FILE = os.path.join(MEDIADIR, "config", "plugin." + PLUGIN)
+LOGDIR = os.environ.get("LOGDIR", os.path.join(MEDIADIR, "logs"))
+PW_RUNTIME = "/run/pipewire-fpp"
+FPPD_STATUS = "http://127.0.0.1:32322/fppd/status"
+
+DEFAULTS = {
+    "port": "8099",
+    "bitrate": "128",
+    "listenKey": "",
+    "captureTarget": "",  # blank = FPP's default output
+    "idleStopSeconds": "15",
+}
+
+CHUNK = 4096              # bytes read from the encoder at a time
+BURST_BYTES = 8 * 1024    # sent to a new listener at once so playback starts fast
+CLIENT_QUEUE_CHUNKS = 64  # ~16s at 128 kbps; a listener this far behind is dropped
+STALL_SECONDS = 10        # no encoder output this long -> restart the encoder
+ENCODER_LATENCY = 0.05    # rough capture -> encoder-output delay, seconds
+CLOCK_WINDOW = 15         # seconds of samples used to map stream bytes to wall time
+
+log = logging.getLogger("showlistener")
+
+
+def setup_logging():
+    os.makedirs(LOGDIR, exist_ok=True)
+    handler = logging.handlers.WatchedFileHandler(os.path.join(LOGDIR, "plugin-" + PLUGIN + ".log"))
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    log.addHandler(logging.StreamHandler(sys.stderr))
+    log.setLevel(logging.INFO)
+
+
+def read_config():
+    """FPP plugin config: lines of  key = "value" ."""
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE) as f:
+            for line in f:
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] == '"':
+                    v = v[1:-1]
+                if k:
+                    cfg[k] = v
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+def int_setting(cfg, key, lo, hi):
+    try:
+        return max(lo, min(hi, int(cfg.get(key, DEFAULTS[key]))))
+    except ValueError:
+        return int(DEFAULTS[key])
+
+
+def mp3_frame_start(buf):
+    """Offset of the first MPEG-1 Layer III frame header in buf, or -1.
+    Sending a new listener data that starts on a frame boundary keeps strict
+    decoders (iOS, VLC) from losing sync on the first chunk."""
+    i = 0
+    n = len(buf)
+    while True:
+        i = buf.find(b"\xff", i)
+        if i < 0 or i + 4 > n:
+            return -1
+        b1, b2 = buf[i + 1], buf[i + 2]
+        if (b1 & 0xFE) == 0xFA and (b2 >> 4) not in (0, 15) and ((b2 >> 2) & 3) != 3:
+            return i
+        i += 1
+
+
+def pw_env():
+    env = dict(os.environ)
+    env["PIPEWIRE_RUNTIME_DIR"] = PW_RUNTIME
+    env["XDG_RUNTIME_DIR"] = PW_RUNTIME
+    env["PIPEWIRE_REMOTE"] = os.path.join(PW_RUNTIME, "pipewire-0")
+    return env
+
+
+class Encoder:
+    """One shared GStreamer process, started on the first listener and
+    stopped a while after the last one leaves, fanned out to every client."""
+
+    def __init__(self, cfg):
+        self.bitrate = int_setting(cfg, "bitrate", 32, 320)
+        self.byterate = self.bitrate * 1000 / 8.0  # CBR at 48 kHz: frames are exact
+        self.pos = 0                                # bytes produced by this encoder run
+        self.clock = collections.deque()            # (time, estimated capture time of byte 0)
+        self.sessions = {}                          # sid -> (queue, first byte position)
+        self.target = cfg.get("captureTarget", "").strip()
+        self.idle_stop = int_setting(cfg, "idleStopSeconds", 0, 3600)
+        self.lock = threading.Lock()
+        self.clients = set()
+        self.proc = None
+        self.burst = bytearray()
+        self.last_data = 0.0
+        self.last_client_left = 0.0
+        self.last_start = 0.0
+        self.error = ""
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+    def pipeline(self):
+        props = "props,stream.capture.sink=true,node.name=showlistener_capture,node.description=Show_Listener"
+        src = ["pipewiresrc", "stream-properties=" + props]
+        if self.target:
+            src.append("target-object=" + self.target)
+        return (["gst-launch-1.0", "-q"] + src + [
+            "!", "queue", "max-size-time=1000000000", "leaky=downstream",
+            "!", "audioconvert", "!", "audioresample",
+            "!", "audio/x-raw,rate=48000,channels=2",
+            "!", "lamemp3enc", "target=bitrate", "bitrate=%d" % self.bitrate, "cbr=true",
+            "!", "fdsink", "fd=1", "sync=false",
+        ])
+
+    def _start(self):
+        cmd = self.pipeline()
+        log.info("starting encoder: %s", " ".join(cmd))
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     env=pw_env(), bufsize=0)
+        self.last_data = self.last_start = time.monotonic()
+        self.burst = bytearray()
+        self.pos = 0
+        self.clock.clear()
+        # Byte positions only mean something within one encoder run, so anyone
+        # still connected to an earlier run reconnects and gets a fresh mapping.
+        for q in self.clients:
+            q.dead = True
+        self.clients.clear()
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
+
+    def _stop(self):
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            log.info("stopping encoder")
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def _stderr(self, p):
+        for line in p.stderr:
+            msg = line.decode(errors="replace").strip()
+            if msg:
+                self.error = msg
+                log.warning("gstreamer: %s", msg)
+
+    def _reader(self, p):
+        while True:
+            data = p.stdout.read(CHUNK)
+            if not data:
+                break
+            with self.lock:
+                if p is not self.proc:
+                    break
+                self.last_data = time.monotonic()
+                self.error = ""
+                self.burst += data
+                self.pos += len(data)
+                now = time.time()
+                # Bytes leave the encoder no earlier than ENCODER_LATENCY after
+                # they were captured, and sometimes later (pipe buffering), so
+                # the smallest recent estimate is the best one.
+                self.clock.append((now, now - self.pos / self.byterate - ENCODER_LATENCY))
+                while self.clock and self.clock[0][0] < now - CLOCK_WINDOW:
+                    self.clock.popleft()
+                if len(self.burst) > BURST_BYTES:
+                    del self.burst[:len(self.burst) - BURST_BYTES]
+                for q in list(self.clients):
+                    try:
+                        q.put_nowait(data)
+                    except queue.Full:
+                        # Too far behind (stalled connection): cut it loose.
+                        self.clients.discard(q)
+                        q.dead = True
+        rc = p.wait()
+        if p is self.proc:
+            log.warning("encoder exited (code %s)", rc)
+
+    def _watchdog(self):
+        while True:
+            time.sleep(1)
+            with self.lock:
+                now = time.monotonic()
+                running = self.proc is not None and self.proc.poll() is None
+                if self.clients:
+                    if not running:
+                        if now - self.last_start >= 3:  # don't spin if GStreamer fails at once
+                            self._start()
+                    elif now - self.last_data > STALL_SECONDS:
+                        log.warning("no audio from encoder for %ds, restarting it", STALL_SECONDS)
+                        self._stop()
+                        self._start()
+                elif self.proc is not None and now - self.last_client_left >= self.idle_stop:
+                    self._stop()
+
+    def add_client(self, sid=None):
+        q = queue.Queue(maxsize=CLIENT_QUEUE_CHUNKS)
+        q.dead = False
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            first = self.pos
+            if self.burst:
+                start = mp3_frame_start(self.burst)
+                if start >= 0:
+                    q.put_nowait(bytes(self.burst[start:]))
+                    first = self.pos - (len(self.burst) - start)
+            self.clients.add(q)
+            if sid:
+                q.sid = sid
+                self.sessions[sid] = (q, first)
+            log.info("listener connected (%d now)", len(self.clients))
+        return q
+
+    def remove_client(self, q):
+        with self.lock:
+            self.clients.discard(q)
+            sid = getattr(q, "sid", None)
+            if sid and self.sessions.get(sid, (None,))[0] is q:
+                del self.sessions[sid]
+            self.last_client_left = time.monotonic()
+            log.info("listener left (%d now)", len(self.clients))
+
+    def sync(self, sid):
+        """When (server wall time) the first byte this listener received was
+        captured. The page adds audio.currentTime to it to know which moment
+        of the show it is playing right now."""
+        with self.lock:
+            sess = self.sessions.get(sid)
+            if not sess or sess[0].dead or not self.clock:
+                return None
+            base = min(c[1] for c in self.clock)
+            return base + sess[1] / self.byterate
+
+    def info(self):
+        with self.lock:
+            return {
+                "listeners": len(self.clients),
+                "encoderRunning": self.proc is not None and self.proc.poll() is None,
+                "bitrate": self.bitrate,
+                "captureTarget": self.target or "FPP default output",
+                "lastError": self.error,
+            }
+
+    def shutdown(self):
+        with self.lock:
+            self._stop()
+
+
+B64 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/"
+
+
+def vd_key(x, y):
+    """Location key exactly as fppd spells it in its frames."""
+    if x >= 4096 or y >= 4096:
+        return (B64[(x >> 12) & 63] + B64[(x >> 6) & 63] + B64[x & 63] +
+                B64[(y >> 12) & 63] + B64[(y >> 6) & 63] + B64[y & 63])
+    return B64[(x >> 6) & 63] + B64[x & 63] + B64[(y >> 6) & 63] + B64[y & 63]
+
+
+def vd_config():
+    """FPP's 2D HTTP Virtual Display output, from co-other.json."""
+    out = {"enabled": False, "port": 32328, "pixelSize": 1}
+    try:
+        with open(os.path.join(MEDIADIR, "config", "co-other.json")) as f:
+            j = json.load(f)
+        for o in j.get("channelOutputs", []):
+            if o.get("type") == "HTTPVirtualDisplay":
+                out["enabled"] = bool(o.get("enabled", 1))
+                out["port"] = int(o.get("port", 32328))
+                out["pixelSize"] = int(o.get("pixelSize", 1) or 1)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def vd_layout():
+    """The pixel layout from FPP's virtualdisplaymap, for the page to draw.
+    Same parsing and de-duplication as FPP's own virtualdisplaybody.php."""
+    cfg = vd_config()
+    path = os.path.join(MEDIADIR, "config", "virtualdisplaymap")
+    result = {"enabled": cfg["enabled"], "width": 0, "height": 0, "pixels": [],
+              "background": os.path.exists(os.path.join(MEDIADIR, "images", "virtualdisplaybackground.jpg"))}
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        result["error"] = "No virtualdisplaymap. Set up the Virtual Display in FPP first."
+        return result
+    lines = [l.strip() for l in lines]
+    i = 0
+    while i < len(lines) and (not lines[i] or lines[i].startswith("#")):
+        i += 1
+    try:
+        w, h = (int(float(v)) for v in lines[i].split(",")[:2])
+    except (IndexError, ValueError):
+        result["error"] = "virtualdisplaymap has no size line"
+        return result
+    seen = set()
+    pixels = []
+    for line in lines[i + 1:]:
+        if not line or line.startswith("#"):
+            continue
+        e = line.split(",")
+        try:
+            ox = int(float(e[0]))
+            oy = h - int(float(e[1]))
+            size = int(e[6]) if len(e) >= 7 and e[6] != "" else 1
+        except (IndexError, ValueError):
+            continue
+        k = vd_key(ox, oy)
+        if k in seen:
+            continue
+        seen.add(k)
+        pixels.append([k, ox, oy, size * cfg["pixelSize"]])
+    result.update(width=w, height=h, pixels=pixels)
+    return result
+
+
+class VirtualDisplayRelay:
+    """One connection to fppd's Virtual Display feed, shared by every page.
+
+    fppd sends only the pixels that changed, and resets its diff for everyone
+    whenever anyone new connects, so we hold the only connection, stamp each
+    frame with the time it arrived, and keep the last few seconds. A page that
+    joins gets the full picture as it was at the start of that window plus
+    every frame since, so it can draw the show as far back as it needs to line
+    up with the (delayed) audio."""
+
+    HISTORY = 8.0              # seconds of frames kept for late joiners and delay
+    HISTORY_BYTES = 24 << 20   # and never more than this
+    IDLE_STOP = 15             # seconds after the last page leaves
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = set()
+        self.frames = collections.deque()  # (time, payload)
+        self.frames_bytes = 0
+        self.base = {}                     # key -> color, as of the oldest kept frame
+        self.base_time = 0.0
+        self.thread = None
+        self.running = False
+        self.connected = False
+        self.error = ""
+        self.last_client_left = 0.0
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+    @staticmethod
+    def _apply(state, payload):
+        for grp in payload.split("|"):
+            color, _, locs = grp.partition(":")
+            if locs:
+                state.update(dict.fromkeys(locs.split(";"), color))
+
+    @staticmethod
+    def _snapshot(state):
+        by_color = collections.defaultdict(list)
+        for k, c in state.items():
+            if c != "000":
+                by_color[c].append(k)
+        return "|".join(c + ":" + ";".join(ks) for c, ks in by_color.items())
+
+    def _broadcast(self, msg):
+        for q in list(self.clients):
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                self.clients.discard(q)
+                q.dead = True
+
+    def _reset(self, t):
+        with self.lock:
+            self.frames.clear()
+            self.frames_bytes = 0
+            self.base = {}
+            self.base_time = t
+            self._broadcast("R %.3f" % t)
+
+    def _frame(self, t, payload):
+        with self.lock:
+            self.frames.append((t, payload))
+            self.frames_bytes += len(payload)
+            while self.frames and (self.frames[0][0] < t - self.HISTORY or
+                                   self.frames_bytes > self.HISTORY_BYTES):
+                ft, fp = self.frames.popleft()
+                self.frames_bytes -= len(fp)
+                self._apply(self.base, fp)
+                self.base_time = ft
+            self._broadcast("F %.3f %s" % (t, payload))
+
+    def _run(self):
+        import http.client
+        while self.running:
+            port = vd_config()["port"]
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", "/")
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise OSError("fppd answered %d" % resp.status)
+                # fppd diffs a new connection against black: start from black.
+                self._reset(time.time())
+                self.connected = True
+                self.error = ""
+                log.info("connected to fppd Virtual Display feed on port %d", port)
+                data = []
+                while self.running:
+                    line = resp.readline()
+                    if not line:
+                        raise OSError("fppd closed the Virtual Display feed")
+                    line = line.decode("ascii", "replace").rstrip("\r\n")
+                    if line.startswith("data:"):
+                        data.append(line[5:].lstrip(" "))
+                    elif line == "":
+                        payload = "".join(data)
+                        data = []
+                        if payload:
+                            self._frame(time.time(), payload)
+                conn.close()
+            except Exception as e:  # noqa: BLE001 - any failure: retry shortly
+                if self.connected or not self.error:
+                    log.warning("Virtual Display feed: %s", e)
+                self.error = str(e) or e.__class__.__name__
+                self.connected = False
+                time.sleep(2)
+        self.connected = False
+        log.info("disconnected from fppd Virtual Display feed")
+
+    def _watchdog(self):
+        while True:
+            time.sleep(1)
+            with self.lock:
+                if self.running and not self.clients and \
+                        time.monotonic() - self.last_client_left >= self.IDLE_STOP:
+                    self.running = False  # the feed thread exits on its next frame
+
+    def add_client(self):
+        q = queue.Queue(maxsize=2000)
+        q.dead = False
+        with self.lock:
+            self.running = True
+            if not (self.thread and self.thread.is_alive()):
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+            q.put_nowait("S %.3f %s" % (self.base_time or time.time(), self._snapshot(self.base)))
+            for t, p in self.frames:
+                if q.full():
+                    break
+                q.put_nowait("F %.3f %s" % (t, p))
+            self.clients.add(q)
+        return q
+
+    def remove_client(self, q):
+        with self.lock:
+            self.clients.discard(q)
+            self.last_client_left = time.monotonic()
+
+    def info(self):
+        return {"connected": self.connected, "viewers": len(self.clients), "error": self.error}
+
+
+def fpp_now_playing():
+    try:
+        with urllib.request.urlopen(FPPD_STATUS, timeout=2) as r:
+            st = json.load(r)
+    except Exception:
+        return {"fppd": False}
+    song = st.get("current_song") or ""
+    seq = st.get("current_sequence") or ""
+    title = os.path.splitext(song or seq)[0]
+    pl = st.get("current_playlist") or {}
+    return {
+        "fppd": True,
+        "state": st.get("status_name", ""),
+        "title": title,
+        "playlist": pl.get("playlist", "") if isinstance(pl, dict) else "",
+        "elapsed": st.get("time_elapsed", ""),
+        "remaining": st.get("time_remaining", ""),
+        "volume": st.get("volume"),
+        "host": st.get("host_name", ""),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ShowListener"
+    protocol_version = "HTTP/1.0"  # endless stream, ends when the socket closes
+
+    def log_message(self, fmt, *args):
+        pass  # keep the plugin log for real events
+
+    def _authorized(self, query):
+        key = self.server.cfg.get("listenKey", "")
+        if not key:
+            return True
+        given = query.get("key", [""])[0]
+        return hmac.compare_digest(given.encode(), key.encode())
+
+    def _send(self, code, ctype, body, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        path = url.path.rstrip("/") or "/"
+
+        if path == "/ping":
+            return self._send(200, "text/plain", b"ok")
+        if not self._authorized(query):
+            return self._send(403, "text/plain; charset=utf-8",
+                              b"Listen key required: add ?key=YOURKEY to the address.\n")
+
+        if path in ("/", "/index.html"):
+            with open(os.path.join(HERE, "www", "player.html"), "rb") as f:
+                return self._send(200, "text/html; charset=utf-8", f.read())
+        if path == "/display":
+            with open(os.path.join(HERE, "www", "display.html"), "rb") as f:
+                return self._send(200, "text/html; charset=utf-8", f.read())
+        if path == "/sync":
+            sid = query.get("sid", [""])[0]
+            body = {"now": time.time(), "start": self.server.encoder.sync(sid)}
+            return self._send(200, "application/json", json.dumps(body).encode())
+        if path == "/vd/layout":
+            return self._send(200, "application/json", json.dumps(vd_layout()).encode())
+        if path == "/vd/background.jpg":
+            try:
+                with open(os.path.join(MEDIADIR, "images", "virtualdisplaybackground.jpg"), "rb") as f:
+                    return self._send(200, "image/jpeg", f.read(), {"Cache-Control": "max-age=300"})
+            except OSError:
+                return self._send(404, "text/plain", b"no background\n")
+        if path == "/vd/events":
+            return self._vd_events()
+        if path == "/icon.png":
+            with open(os.path.join(HERE, "icon.png"), "rb") as f:
+                return self._send(200, "image/png", f.read(), {"Cache-Control": "max-age=86400"})
+        if path == "/status":
+            body = dict(fpp_now_playing())
+            body["stream"] = self.server.encoder.info()
+            body["display"] = self.server.vd.info()
+            return self._send(200, "application/json",
+                              json.dumps(body).encode(), {"Access-Control-Allow-Origin": "*"})
+        if path in ("/stream.mp3", "/stream"):
+            return self._stream()
+        self._send(404, "text/plain", b"not found\n")
+
+    def _stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("icy-name", "FPP Show Audio")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        enc = self.server.encoder
+        sid = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("sid", [""])[0][:40]
+        q = enc.add_client(sid)
+        idle = 0
+        try:
+            while not q.dead:
+                try:
+                    data = q.get(timeout=1)
+                except queue.Empty:
+                    idle += 1
+                    if idle >= 30:
+                        break  # encoder not producing anything; let the player reconnect
+                    continue
+                idle = 0
+                if data is None:
+                    break
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            enc.remove_client(q)
+
+
+    def _vd_events(self):
+        """The Virtual Display frames, each stamped with server time:
+             S <t> <pixels>   full picture as of t (start from black, then apply)
+             F <t> <pixels>   pixels that changed at t (fppd's own format)
+             R <t>            everything went black at t (fppd reconnected)"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        vd = self.server.vd
+        q = vd.add_client()
+        last = time.monotonic()
+        try:
+            while not q.dead:
+                try:
+                    msg = q.get(timeout=1)
+                except queue.Empty:
+                    if time.monotonic() - last > 15:
+                        self.wfile.write(b": keepalive\n\n")
+                        last = time.monotonic()
+                    continue
+                self.wfile.write(b"data: " + msg.encode() + b"\n\n")
+                last = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            vd.remove_client(q)
+
+
+def watch_config(server, mtime):
+    while True:
+        time.sleep(2)
+        try:
+            m = os.path.getmtime(CONFIG_FILE)
+        except OSError:
+            m = None
+        if m != mtime:
+            log.info("settings changed, restarting")
+            server.encoder.shutdown()
+            os._exit(0)  # systemd brings us back with the new settings
+
+
+def main():
+    setup_logging()
+    for tool in ("gst-launch-1.0",):
+        if not shutil.which(tool):
+            log.error("%s not found; this plugin needs FPP 10 (GStreamer + PipeWire)", tool)
+    cfg = read_config()
+    port = int_setting(cfg, "port", 1024, 65535)
+    try:
+        mtime = os.path.getmtime(CONFIG_FILE)
+    except OSError:
+        mtime = None
+
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.cfg = cfg
+    server.encoder = Encoder(cfg)
+    server.vd = VirtualDisplayRelay()
+
+    def stop(*_):
+        server.encoder.shutdown()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    threading.Thread(target=watch_config, args=(server, mtime), daemon=True).start()
+    log.info("Show Listener on port %d, %d kbps MP3, capture: %s, key %s",
+             port, server.encoder.bitrate, server.encoder.target or "FPP default output",
+             "set" if cfg.get("listenKey") else "not set")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

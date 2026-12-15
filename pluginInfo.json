@@ -1,0 +1,39 @@
+{
+	"repoName": "fpp-plugin-ShowListener",
+	"name": "Show Listener",
+	"author": "Securitron83",
+	"description": "Listen to this FPP's show audio in a web browser, from anywhere you can reach the FPP. Streams FPP's audio output as MP3 from the FPP itself: no outside server, no location check. Personal testing tool.",
+	"homeURL": "https://github.com/Securitron83/fpp-plugin-ShowListener",
+	"srcURL": "https://github.com/Securitron83/fpp-plugin-ShowListener.git",
+	"bugURL": "https://github.com/Securitron83/fpp-plugin-ShowListener/issues",
+	"iconURL": "https://raw.githubusercontent.com/Securitron83/fpp-plugin-ShowListener/main/icon.png",
+	"allowUpdates": 1,
+	"releaseNotesStyle": "gitHistory",
+	"privacy": {
+		"summary": "Runs on this device only. Serves the show audio on its own port to whoever can reach that port.",
+		"sends": [],
+		"collects": [],
+		"sensors": [],
+		"remoteAccess": "lan",
+		"systemChanges": [
+			{
+				"kind": "service",
+				"what": "Installs and runs the fpp-showlistener systemd service (a small Python web server plus a GStreamer MP3 encoder while someone is listening)"
+			},
+			{
+				"kind": "network",
+				"what": "Listens on TCP port 8099 (configurable) on every network interface"
+			}
+		],
+		"closedCode": false,
+		"other": "Anyone who can reach the listener port can hear the show audio unless you set a listen key."
+	},
+	"versions": [
+		{
+			"minFPPVersion": "10.0",
+			"maxFPPVersion": "0",
+			"branch": "main",
+			"sha": ""
+		}
+	]
+}
