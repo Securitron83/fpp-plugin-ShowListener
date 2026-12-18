@@ -64,6 +64,7 @@ CLIENT_QUEUE_CHUNKS = 64  # ~16s at 128 kbps; a listener this far behind is drop
 STALL_SECONDS = 10        # no encoder output this long -> restart the encoder
 STALL_BACKOFF_MAX = 300   # ...waiting longer each time it doesn't help, up to this
 FILL_AFTER = 0.6          # no encoder output this long -> send listeners silence
+FILL_BEHIND = 0.4         # ...or the stream this many seconds behind real time
 MP3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 ENCODER_LATENCY = 0.05    # rough capture -> encoder-output delay, seconds
 CLOCK_WINDOW = 15         # seconds of samples used to map stream bytes to wall time
@@ -192,9 +193,10 @@ class Encoder:
             self.clock.append((wall, wall - self.pos / self.byterate - ENCODER_LATENCY))
             while self.clock and self.clock[0][0] < wall - CLOCK_WINDOW:
                 self.clock.popleft()
-            # The stream is exactly as far along as the audio: silence, if
-            # it's needed, starts from here.
-            self.anchor = now - self.pos / self.byterate
+        # The stream must keep up with real time. Audio that arrives in a rush
+        # (a backlog after a stall) moves the reference forward, so silence
+        # is never added on top of it.
+        self.anchor = min(self.anchor, now - self.pos / self.byterate)
         keep = BURST_BYTES - BURST_BYTES % self.frame
         if len(self.burst) > keep:
             del self.burst[:len(self.burst) - keep]
@@ -207,18 +209,24 @@ class Encoder:
                 q.dead = True
 
     def _filler(self):
-        """When the capture stops delivering (PipeWire's graph stalls while a
-        USB sound card fails to start, for one), keep listeners playing with
-        silent frames instead of letting their players run dry and give up."""
+        """When the capture stops delivering, or delivers slower than real
+        time (PipeWire's graph stalls or crawls while a USB sound card fails
+        to start, for one), top the stream up with silent frames so players
+        keep playing instead of running dry and giving up."""
         while True:
             time.sleep(0.1)
             with self.lock:
                 if not self.clients or not self.header:
                     continue
                 now = time.monotonic()
-                if now - max(self.last_real, self.last_start) < FILL_AFTER:
-                    continue
                 due = (now - self.anchor) * self.byterate - self.pos
+                if now - max(self.last_real, self.last_start) < FILL_AFTER:
+                    # Audio is arriving: step in only if it's falling behind,
+                    # and leave it a little slack (capture and system clocks
+                    # differ slightly, so this also absorbs drift now and then).
+                    if due < FILL_BEHIND * self.byterate:
+                        continue
+                    due -= 0.1 * self.byterate
                 n = min(int(due // self.frame), int(2 * self.byterate) // self.frame)
                 if n <= 0:
                     continue
