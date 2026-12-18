@@ -4,7 +4,7 @@
 // block audio from another port inside this page, so it opens in its own tab).
 $pluginName = 'fpp-plugin-ShowListener';
 $cfgFile = $settings['configDirectory'] . '/plugin.' . $pluginName;
-$cfg = file_exists($cfgFile) ? @parse_ini_file($cfgFile) : array();
+$cfg = file_exists($cfgFile) ? custom_parse_ini_file($cfgFile) : array();
 function slGet($cfg, $k, $d) { return isset($cfg[$k]) && $cfg[$k] !== '' ? $cfg[$k] : $d; }
 $port = intval(slGet($cfg, 'port', 8099));
 $bitrate = intval(slGet($cfg, 'bitrate', 128));

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 # Show Listener install: (re)writes and starts the fpp-showlistener service.
 # Safe to run more than once. Runs as root (no sudo needed).
 : "${FPPDIR:=/opt/fpp}"

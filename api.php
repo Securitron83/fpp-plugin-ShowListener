@@ -11,7 +11,7 @@ function getEndpointsfpppluginShowListener() {
 function fpppluginShowListenerStatus() {
 	global $settings;
 	$cfgFile = $settings['configDirectory'] . '/plugin.fpp-plugin-ShowListener';
-	$cfg = file_exists($cfgFile) ? @parse_ini_file($cfgFile) : array();
+	$cfg = file_exists($cfgFile) ? custom_parse_ini_file($cfgFile) : array();
 	$port = isset($cfg['port']) ? intval($cfg['port']) : 8099;
 	if ($port < 1024 || $port > 65535) $port = 8099;
 	$url = "http://127.0.0.1:$port/status";
