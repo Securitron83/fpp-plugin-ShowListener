@@ -27,6 +27,7 @@ import os
 import queue
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -61,6 +62,9 @@ CHUNK = 4096              # bytes read from the encoder at a time
 BURST_BYTES = 8 * 1024    # sent to a new listener at once so playback starts fast
 CLIENT_QUEUE_CHUNKS = 64  # ~16s at 128 kbps; a listener this far behind is dropped
 STALL_SECONDS = 10        # no encoder output this long -> restart the encoder
+STALL_BACKOFF_MAX = 300   # ...waiting longer each time it doesn't help, up to this
+FILL_AFTER = 0.6          # no encoder output this long -> send listeners silence
+MP3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 ENCODER_LATENCY = 0.05    # rough capture -> encoder-output delay, seconds
 CLOCK_WINDOW = 15         # seconds of samples used to map stream bytes to wall time
 
@@ -134,8 +138,20 @@ class Encoder:
     def __init__(self, cfg):
         self.bitrate = int_setting(cfg, "bitrate", 32, 320)
         self.byterate = self.bitrate * 1000 / 8.0  # CBR at 48 kHz: frames are exact
-        self.pos = 0                                # bytes produced by this encoder run
+        # MPEG-1 Layer III at 48 kHz: every frame is exactly 3 bytes per kbps
+        # (1152 samples, never padded), so the stream can be cut into frames
+        # and silence spliced in without a decoder noticing.
+        self.frame = 3 * self.bitrate
+        self.pos = 0                                # bytes sent to listeners (all encoder runs)
         self.clock = collections.deque()            # (time, estimated capture time of byte 0)
+        self.anchor = 0.0                           # monotonic time at which byte 0 was due
+        self.pending = bytearray()                  # partial frame from the encoder
+        self.aligned = False                        # pending starts on a frame header
+        self.header = self._default_header()        # copied from the encoder once it talks
+        self.filled = False                         # silence sent since the last real audio
+        self.last_real = 0.0
+        self.stall_wait = STALL_SECONDS
+        self.restarts = 0
         self.sessions = {}                          # sid -> (queue, first byte position)
         self.target = cfg.get("captureTarget", "").strip()
         self.idle_stop = int_setting(cfg, "idleStopSeconds", 0, 3600)
@@ -148,6 +164,67 @@ class Encoder:
         self.last_start = 0.0
         self.error = ""
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._filler, daemon=True).start()
+
+    def _default_header(self):
+        """Frame header LAME uses at this bitrate (48 kHz joint stereo, no CRC)."""
+        if self.bitrate not in MP3_BITRATES:
+            return None
+        return bytes((0xFF, 0xFB, (MP3_BITRATES.index(self.bitrate) << 4) | 0x04, 0x44))
+
+    def _emit(self, data, real):
+        """Send whole frames to every listener. Call with the lock held."""
+        now = time.monotonic()
+        self.burst += data
+        self.pos += len(data)
+        if real:
+            self.last_data = self.last_real = now
+            self.error = ""
+            if self.filled:
+                # The mapping from bytes to capture time moved while silence
+                # was standing in for the audio: measure it afresh.
+                self.clock.clear()
+                self.filled = False
+            wall = time.time()
+            # Bytes leave the encoder no earlier than ENCODER_LATENCY after
+            # they were captured, and sometimes later (pipe buffering), so
+            # the smallest recent estimate is the best one.
+            self.clock.append((wall, wall - self.pos / self.byterate - ENCODER_LATENCY))
+            while self.clock and self.clock[0][0] < wall - CLOCK_WINDOW:
+                self.clock.popleft()
+            # The stream is exactly as far along as the audio: silence, if
+            # it's needed, starts from here.
+            self.anchor = now - self.pos / self.byterate
+        keep = BURST_BYTES - BURST_BYTES % self.frame
+        if len(self.burst) > keep:
+            del self.burst[:len(self.burst) - keep]
+        for q in list(self.clients):
+            try:
+                q.put_nowait(data)
+            except queue.Full:
+                # Too far behind (stalled connection): cut it loose.
+                self.clients.discard(q)
+                q.dead = True
+
+    def _filler(self):
+        """When the capture stops delivering (PipeWire's graph stalls while a
+        USB sound card fails to start, for one), keep listeners playing with
+        silent frames instead of letting their players run dry and give up."""
+        while True:
+            time.sleep(0.1)
+            with self.lock:
+                if not self.clients or not self.header:
+                    continue
+                now = time.monotonic()
+                if now - max(self.last_real, self.last_start) < FILL_AFTER:
+                    continue
+                due = (now - self.anchor) * self.byterate - self.pos
+                n = min(int(due // self.frame), int(2 * self.byterate) // self.frame)
+                if n <= 0:
+                    continue
+                silent = self.header + bytes(self.frame - 4)
+                self.filled = True
+                self._emit(silent * n, False)
 
     def pipeline(self):
         props = "props,stream.capture.sink=true,node.name=showlistener_capture,node.description=Show_Listener"
@@ -167,15 +244,14 @@ class Encoder:
         log.info("starting encoder: %s", " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      env=pw_env(), bufsize=0)
-        self.last_data = self.last_start = time.monotonic()
-        self.burst = bytearray()
-        self.pos = 0
-        self.clock.clear()
-        # Byte positions only mean something within one encoder run, so anyone
-        # still connected to an earlier run reconnects and gets a fresh mapping.
-        for q in self.clients:
-            q.dead = True
-        self.clients.clear()
+        now = time.monotonic()
+        self.last_data = self.last_start = now
+        self.pending = bytearray()
+        self.aligned = False
+        if not self.clients:
+            self.anchor = now - self.pos / self.byterate
+        # Listeners stay connected: each run's output is cut into whole frames
+        # and appended to the same stream, with silence covering the gap.
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
 
@@ -205,28 +281,38 @@ class Encoder:
                 if p is not self.proc:
                     break
                 self.last_data = time.monotonic()
-                self.error = ""
-                self.burst += data
-                self.pos += len(data)
-                now = time.time()
-                # Bytes leave the encoder no earlier than ENCODER_LATENCY after
-                # they were captured, and sometimes later (pipe buffering), so
-                # the smallest recent estimate is the best one.
-                self.clock.append((now, now - self.pos / self.byterate - ENCODER_LATENCY))
-                while self.clock and self.clock[0][0] < now - CLOCK_WINDOW:
-                    self.clock.popleft()
-                if len(self.burst) > BURST_BYTES:
-                    del self.burst[:len(self.burst) - BURST_BYTES]
-                for q in list(self.clients):
-                    try:
-                        q.put_nowait(data)
-                    except queue.Full:
-                        # Too far behind (stalled connection): cut it loose.
-                        self.clients.discard(q)
-                        q.dead = True
+                self.pending += data
+                frames = self._take_frames()
+                if frames:
+                    self._emit(frames, True)
         rc = p.wait()
         if p is self.proc:
             log.warning("encoder exited (code %s)", rc)
+
+    def _take_frames(self):
+        """Whole frames from the start of pending (lock held). Anything that
+        doesn't line up with a frame header is skipped until one does."""
+        buf, f, out = self.pending, self.frame, bytearray()
+        while True:
+            if not self.aligned or (len(buf) >= 2 and (buf[0] != 0xFF or (buf[1] & 0xFE) != 0xFA)):
+                start = mp3_frame_start(buf)
+                if start < 0:
+                    del buf[:max(0, len(buf) - 3)]  # a header may straddle the next read
+                    self.aligned = False
+                    break
+                del buf[:start]
+                self.aligned = True
+                if self.bitrate in MP3_BITRATES and buf[2] >> 4 != MP3_BITRATES.index(self.bitrate):
+                    del buf[:1]  # not one of ours (false sync inside audio data)
+                    self.aligned = False
+                    continue
+            if len(buf) < f:
+                break
+            if self.header is None or self.header[:3] != bytes(buf[:3]):
+                self.header = bytes(buf[:4])  # silence will match the real stream
+            out += buf[:f]
+            del buf[:f]
+        return bytes(out)
 
     def _watchdog(self):
         while True:
@@ -238,8 +324,17 @@ class Encoder:
                     if not running:
                         if now - self.last_start >= 3:  # don't spin if GStreamer fails at once
                             self._start()
-                    elif now - self.last_data > STALL_SECONDS:
-                        log.warning("no audio from encoder for %ds, restarting it", STALL_SECONDS)
+                    elif now - self.last_start > 60 and now - self.last_real < 2:
+                        self.stall_wait = STALL_SECONDS  # this run is healthy: reset the backoff
+                    if running and now - max(self.last_data, self.last_start) > self.stall_wait:
+                        # Restarting rarely helps when PipeWire itself is stuck
+                        # (and makes it retry a failing card), so wait longer
+                        # each time; listeners hear silence meanwhile.
+                        self.restarts += 1
+                        log.warning("no audio from the capture for %ds, restarting the encoder"
+                                    " (next try after %ds)", self.stall_wait,
+                                    min(self.stall_wait * 2, STALL_BACKOFF_MAX))
+                        self.stall_wait = min(self.stall_wait * 2, STALL_BACKOFF_MAX)
                         self._stop()
                         self._start()
                 elif self.proc is not None and now - self.last_client_left >= self.idle_stop:
@@ -607,9 +702,16 @@ class VirtualDisplayRelay:
                     raise OSError("the %s Virtual Display output is not enabled in FPP" % self.view.upper())
                 conn = http.client.HTTPConnection(FPPD_HOST, port, timeout=10)
                 conn.request("GET", "/")
+                sock = conn.sock  # the response takes it over (conn.sock goes None)
                 resp = conn.getresponse()
                 if resp.status != 200:
                     raise OSError("fppd answered %d" % resp.status)
+                # An idle show sends nothing at all (2D sends only changes,
+                # 3D only lit frames), so don't time out and reconnect every
+                # few seconds: that also made fppd re-diff for every viewer.
+                # fppd stopping or restarting closes the socket, which ends this.
+                sock.settimeout(None)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 # fppd diffs a new connection against black: start from black.
                 self.prev3d = {}
                 self._reset(time.time())
