@@ -67,6 +67,7 @@
   </div>
 
   <div class="foot" id="foot"></div>
+  <div class="foot" id="novd" style="display:none">Audio only: this FPP has no Virtual Display output set up and enabled, so there are no lights to show.</div>
 </div>
 
 <audio id="audio" preload="none"></audio>
@@ -75,6 +76,7 @@
 (function () {
   var key = new URLSearchParams(location.search).get('key') || '';
   var q = key ? '?key=' + encodeURIComponent(key) : '';
+  if (/[?&]novd=1/.test(location.search)) document.getElementById('novd').style.display = 'block';
   var audio = document.getElementById('audio');
   var playBtn = document.getElementById('play');
   var stateEl = document.getElementById('state');
@@ -166,11 +168,17 @@
             album: s.host || 'Show', artwork: [{ src: 'icon.png', sizes: '256x256', type: 'image/png' }] });
         }
       }
-      var st = s.stream || {};
+      var st = s.stream || {}, d = s.display || {}, av = d.available || {};
+      var watch = '';
+      if (d['default'] !== 'none' && (av['2d'] || av['3d'])) {
+        var views = ['2d', '3d'].filter(function (v) { return av[v]; });
+        watch = ' · watch the lights with sound: ' + views.map(function (v) {
+          return '<a href="display' + esc(q + (q ? '&' : '?') + 'view=' + v) + '">' + v.toUpperCase() + '</a>';
+        }).join(' / ');
+      }
       document.getElementById('foot').innerHTML = esc(st.bitrate + ' kbps MP3') +
         (st.listeners ? ' · ' + esc(st.listeners) + ' listening' : '') +
-        ' · <a href="stream.mp3' + esc(q) + '">direct stream link</a>' +
-        ' · <a href="display' + esc(q) + '">watch the Virtual Display with sound</a>';
+        ' · <a href="stream.mp3' + esc(q) + '">direct stream link</a>' + watch;
     }).catch(function () {});
   }
   poll();

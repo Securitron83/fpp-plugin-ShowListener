@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<script type="importmap">{"imports":{"three":"./three/three.module.js","three/addons/":"./three/"}}</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0a0f1f">
 <title>Show Listener – Display</title>
@@ -17,8 +18,17 @@
   header img { width:34px; height:34px; border-radius:8px; }
   header .t { font-weight:600; }
   header .h { color:var(--dim); font-size:.8rem; }
-  header a { margin-left:auto; color:var(--dim); font-size:.8rem; }
+  header a { color:var(--dim); font-size:.8rem; }
+  header #audioOnly { margin-left:10px; }
+  header .seg[hidden] + #audioOnly { margin-left:auto; }
   #stage { display:flex; justify-content:center; padding:0 8px; }
+  #three { display:none; position:relative; border-radius:6px; overflow:hidden; background:#05070d; touch-action:none; }
+  #three canvas { display:block; }
+  .seg { display:inline-flex; border:1px solid rgba(255,255,255,.18); border-radius:999px; overflow:hidden; margin-left:auto; }
+  .seg button { background:none; color:var(--dim); border:none; padding:5px 12px; font-size:.8rem; cursor:pointer; }
+  .seg button.on { background:linear-gradient(135deg,var(--cyan),var(--purple)); color:#fff; }
+  .seg[hidden] { display:none; }
+  .ctl3d[hidden] { display:none !important; }
   #vd { display:block; background:#000 center / 100% 100% no-repeat; border-radius:6px; max-width:100%; }
   #msg { text-align:center; color:var(--dim); padding:40px 16px; display:none; }
   .bar { max-width:900px; margin:12px auto 0; padding:0 14px 20px; display:grid;
@@ -44,10 +54,11 @@
 <header>
   <img src="icon.png" alt="">
   <div><div class="t">Show Listener</div><div class="h" id="host"></div></div>
+  <div class="seg" id="viewSeg" hidden><button data-v="2d">2D</button><button data-v="3d">3D</button></div>
   <a id="audioOnly" href="./">Audio only</a>
 </header>
 
-<div id="stage"><canvas id="vd" width="320" height="180"></canvas></div>
+<div id="stage"><canvas id="vd" width="320" height="180"></canvas><div id="three"></div></div>
 <div id="msg"></div>
 
 <div class="bar">
@@ -61,6 +72,10 @@
     <span>Volume</span><input type="range" id="vol" min="0" max="1" step="0.01" value="1"><span></span>
     <span>Sync</span><input type="range" id="nudge" min="-0.6" max="0.6" step="0.01" value="0" title="Move the lights earlier or later than the sound">
     <button class="btn" id="nudgeReset">0 ms</button>
+    <span class="ctl3d" hidden>Bulbs</span><input class="ctl3d" hidden type="range" id="bulb" min="0.5" max="5" step="0.1" value="1.5" title="Bulb size">
+    <button class="btn ctl3d" hidden id="camReset" title="Back to the starting view">Reset view</button>
+    <span class="ctl3d" hidden>House</span><input class="ctl3d" hidden type="range" id="houseLight" min="0" max="1" step="0.01" value="0.15" title="House model brightness (0 hides it)">
+    <span class="ctl3d" hidden></span>
   </div>
   <div class="foot" id="foot"></div>
 </div>
@@ -88,7 +103,7 @@
   var layout = null, pix = {}, keys = [], scale = 1, dpr = 1;
 
   function sizeCanvas() {
-    if (!layout || !layout.width) return;
+    if (view !== '2d' || !layout || !layout.width) return;
     var maxW = Math.min(window.innerWidth - 16, 1400);
     var maxH = Math.max(160, window.innerHeight * 0.68);
     var w = maxW, h = w * layout.height / layout.width;
@@ -122,6 +137,8 @@
     ctx.fill();
   }
   function clearPixels() { ctx.clearRect(0, 0, canvas.width, canvas.height); fillKeys('#000', keys); }
+  var R2 = { clear: clearPixels, apply: function (p) { applyPayload(p); }, draw: function () {},
+             resize: sizeCanvas, destroy: function () { canvas.style.display = 'none'; } };
   var hex = {}, B64 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/';
   for (var i = 0; i < 64; i++) hex[B64[i]] = ('0' + (i << 2).toString(16)).slice(-2);
   function applyPayload(payload) {
@@ -139,7 +156,7 @@
   function openEvents() {
     if (es) es.close();
     events = []; lastApplied = 0;
-    es = new EventSource(u('vd/events'));
+    es = new EventSource(u('vd/events', 'view=' + view));
     es.onmessage = function (m) {
       var d = m.data, sp1 = d.indexOf(' '), sp2 = d.indexOf(' ', sp1 + 1);
       var t = parseFloat(sp2 < 0 ? d.substring(sp1 + 1) : d.substring(sp1 + 1, sp2));
@@ -148,11 +165,12 @@
       if (events.length > 4000) events.splice(0, events.length - 4000);
     };
   }
-  function resync() { if (layout && !document.hidden) openEvents(); }
+  function resync() { if (R && !document.hidden) openEvents(); }
 
   var delay = 0, delayTarget = 0, nudge = 0;
   function render() {
     requestAnimationFrame(render);
+    if (!R) return;
     updateDelay();
     var renderT = serverNow() - delay - nudge;
     // The view jumped back in time (audio just started, or sync moved the
@@ -161,11 +179,12 @@
     var n = 0;
     while (n < events.length && events[n].t <= renderT) {
       var e = events[n++];
-      if (e.type === 'S' || e.type === 'R') clearPixels();
-      if (e.type !== 'R') applyPayload(e.p);
+      if (e.type === 'S' || e.type === 'R') R.clear();
+      if (e.type !== 'R') R.apply(e.p);
       lastApplied = e.t;
     }
     if (n) events.splice(0, n);
+    R.draw();
   }
 
   // ---------- audio ----------
@@ -274,7 +293,7 @@
     if (document.hidden) { if (es) { es.close(); es = null; } events = []; }
     else resync();
   });
-  window.addEventListener('resize', function () { clearTimeout(window._rz); window._rz = setTimeout(sizeCanvas, 200); });
+  window.addEventListener('resize', function () { clearTimeout(window._rz); window._rz = setTimeout(function () { if (R) R.resize(); }, 200); });
 
   // ---------- status ----------
   function poll() {
@@ -293,21 +312,195 @@
   }
   poll(); setInterval(poll, 2000);
 
-  // ---------- start ----------
-  fetch(u('vd/layout'), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (l) {
-    if (!l.pixels || !l.pixels.length) {
-      var m = document.getElementById('msg');
-      m.style.display = 'block';
-      m.textContent = (l.error || 'The Virtual Display has no pixels.') +
-        ' In FPP, set up an HTTP Virtual Display output (Input/Output Setup → Channel Outputs → Other) and its layout.';
-      canvas.style.display = 'none';
-      return;
+  // ---------- 3D ----------
+  var three = document.getElementById('three'), bulbEl = document.getElementById('bulb'), houseEl = document.getElementById('houseLight');
+  var lin = [];  // RGB666 digit -> linear light (the feed's colours are sRGB)
+  for (var i = 0; i < 64; i++) { var c = i / 63; lin[B64.charCodeAt(i)] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+
+  function make3D(T, OrbitControls, OBJLoader, MTLLoader, l) {
+    var n = l.count, xyz = l.xyz, sz = l.size, xOff = l.centerAt0 ? l.previewWidth / 2 : 0;
+    var renderer = new T.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    renderer.outputColorSpace = T.SRGBColorSpace;
+    three.innerHTML = ''; three.appendChild(renderer.domElement); three.style.display = 'block';
+    var scene = new T.Scene(); scene.background = new T.Color(0x05070d);
+    var amb = new T.AmbientLight(0xffffff, 1), hemi = new T.HemisphereLight(0xbfd4ff, 0x202020, 1), sun = new T.DirectionalLight(0xffffff, 1);
+    sun.position.set(0.4, 1, 0.8); scene.add(amb, hemi, sun);
+
+    // Bulbs: one instanced sphere per pixel, in the map's own (xLights world) coordinates.
+    var geo = new T.SphereGeometry(1, 10, 8), mat = new T.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+    var mesh = new T.InstancedMesh(geo, mat, n);
+    mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
+    var colors = new Float32Array(n * 3), dark = 0.004;  // unlit bulbs: just visible against the house
+    for (var i = 0; i < n * 3; i++) colors[i] = dark;
+    mesh.instanceColor = new T.InstancedBufferAttribute(colors, 3);
+    mesh.instanceColor.setUsage(T.DynamicDrawUsage);
+    var m4 = new T.Matrix4(), q = new T.Quaternion(), v = new T.Vector3(), sc = new T.Vector3();
+    function placeBulbs() {
+      var k = parseFloat(bulbEl.value);
+      for (var i = 0; i < n; i++) {
+        var r = Math.max(0.6, sz[i] / 2) * k;
+        m4.compose(v.set(xyz[i * 3] + xOff, xyz[i * 3 + 1], xyz[i * 3 + 2]), q, sc.set(r, r, r));
+        mesh.setMatrixAt(i, m4);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
     }
-    layout = l;
-    if (l.background) canvas.style.backgroundImage = 'url("' + u('vd/background.jpg') + '")';
-    sizeCanvas();
+    placeBulbs(); scene.add(mesh);
+
+    // Frame the lights: middle 98% of the pixels (a few stray ones, e.g. DMX
+    // fixtures parked off the layout, would otherwise push the camera away).
+    function pct(axis, p) { var a = []; for (var i = axis; i < xyz.length; i += 3) a.push(xyz[i]); a.sort(function (x, y) { return x - y; }); return a[Math.floor((a.length - 1) * p)] || 0; }
+    var lo = [pct(0, .01) + xOff, pct(1, .01), pct(2, .01)], hi = [pct(0, .99) + xOff, pct(1, .99), pct(2, .99)];
+    var target = new T.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+    var radius = Math.max(50, 0.5 * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+    var camera = new T.PerspectiveCamera(45, 16 / 9, 1, radius * 40);
+    var controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true; controls.dampingFactor = 0.12; controls.maxDistance = radius * 12; controls.minDistance = 5;
+    function home() {
+      var d = radius / Math.sin(22.5 * Math.PI / 180) * 0.95, h = 15 * Math.PI / 180, a = 12 * Math.PI / 180;
+      camera.position.set(target.x + d * Math.cos(a) * Math.sin(h), target.y + d * Math.sin(a), target.z + d * Math.cos(a) * Math.cos(h));
+      controls.target.copy(target); controls.update();
+    }
+    var saved = null; try { saved = JSON.parse(localStorage.getItem('slCam3d') || 'null'); } catch (e) {}
+    if (saved && saved.p && saved.t) { camera.position.fromArray(saved.p); controls.target.fromArray(saved.t); controls.update(); } else home();
+    controls.addEventListener('end', function () { try { localStorage.setItem('slCam3d', JSON.stringify({ p: camera.position.toArray(), t: controls.target.toArray() })); } catch (e) {} });
+
+    // House and grid from FPP's virtdisplay.json, lit to the House slider.
+    var props = [];
+    function houseLight() {
+      var k = parseFloat(houseEl.value);
+      amb.intensity = 0.25 + 2.2 * k; hemi.intensity = 1.6 * k; sun.intensity = 1.8 * k;
+      props.forEach(function (o) { o.visible = k > 0.001; });
+    }
+    var mgr = new T.LoadingManager();
+    mgr.setURLModifier(function (url) {
+      if (/^(blob|data):/.test(url)) return url;
+      return u('vd/assets/' + encodeURIComponent(decodeURIComponent(url.split('/').pop().split('?')[0])));
+    });
+    function place(o, c) {
+      o.position.set(+c.WorldPosX || 0, +c.WorldPosY || 0, +c.WorldPosZ || 0);
+      o.rotation.set((+c.RotateX || 0) * Math.PI / 180, (+c.RotateY || 0) * Math.PI / 180, (+c.RotateZ || 0) * Math.PI / 180);
+      o.scale.set(+c.ScaleX || 1, +c.ScaleY || 1, +c.ScaleZ || 1);
+    }
+    function addObj(o) { props.push(o); scene.add(o); houseLight(); }
+    (l.objects || []).forEach(function (c) {
+      if (c.DisplayAs === 'Gridlines') {
+        var w = Math.max(+c.GridWidth || 1000, +c.GridHeight || 1000), col = new T.Color(c.GridColor || '#004a00').multiplyScalar(0.6);
+        var g = new T.GridHelper(w, Math.max(1, Math.round(w / (+c.GridLineSpacing || 50))), col, col);
+        g.position.set(+c.WorldPosX || 0, +c.WorldPosY || 0, +c.WorldPosZ || 0);
+        addObj(g);
+      } else if (c.DisplayAs === 'Mesh' && c.ObjFile) {
+        var obj = c.ObjFile, mtl = obj.replace(/\.obj$/i, '.mtl');
+        var loadObj = function (materials) {
+          var ol = new OBJLoader(mgr); if (materials) ol.setMaterials(materials);
+          ol.load(obj, function (o) {
+            o.traverse(function (m) { if (m.isMesh) { [].concat(m.material).forEach(function (x) { x.side = T.DoubleSide; }); } });
+            place(o, c); addObj(o);
+          }, null, function () { showMsg('Could not load the 3D model ' + obj + '.'); });
+        };
+        new MTLLoader(mgr).load(mtl, function (m) { m.preload(); loadObj(m); }, null, function () { loadObj(null); });
+      }
+    });
+    houseLight();
+
+    function size() {
+      var w = Math.min(window.innerWidth - 16, 1400), h = Math.max(220, Math.min(window.innerHeight * 0.68, w * 0.62));
+      three.style.width = w + 'px'; three.style.height = h + 'px';
+      renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+    }
+    size();
+
+    var dirty = true;
+    bulbEl.oninput = function () { placeBulbs(); try { localStorage.setItem('slBulb', bulbEl.value); } catch (e) {} };
+    houseEl.oninput = function () { houseLight(); try { localStorage.setItem('slHouse', houseEl.value); } catch (e) {} };
+    document.getElementById('camReset').onclick = function () { home(); try { localStorage.removeItem('slCam3d'); } catch (e) {} };
+    return {
+      clear: function () { for (var i = 0; i < n * 3; i++) colors[i] = dark; dirty = true; },
+      apply: function (payload) {
+        if (!payload) return;
+        var groups = payload.split('|');
+        for (var g = 0; g < groups.length; g++) {
+          var c = groups[g], colon = c.indexOf(':');
+          if (colon !== 3) continue;
+          var r = lin[c.charCodeAt(0)], gg = lin[c.charCodeAt(1)], b = lin[c.charCodeAt(2)];
+          if (r + gg + b === 0) r = gg = b = dark;
+          var idx = c.substring(4).split(';');
+          for (var j = 0; j < idx.length; j++) {
+            var k = idx[j] * 3;
+            if (k >= 0 && k < colors.length) { colors[k] = r; colors[k + 1] = gg; colors[k + 2] = b; }
+          }
+        }
+        dirty = true;
+      },
+      draw: function () {
+        if (dirty) { mesh.instanceColor.needsUpdate = true; dirty = false; }
+        controls.update(); renderer.render(scene, camera);
+      },
+      resize: size,
+      destroy: function () { controls.dispose(); renderer.dispose(); three.innerHTML = ''; three.style.display = 'none'; }
+    };
+  }
+
+  // ---------- views ----------
+  var R = null, view = '', avail = { '2d': false, '3d': false }, loading = 0;
+  function showMsg(t) { var m = document.getElementById('msg'); m.style.display = t ? 'block' : 'none'; m.textContent = t || ''; }
+  function setView(v) {
+    if (!avail[v] || (v === view && R)) return;
+    var my = ++loading;
+    if (es) { es.close(); es = null; }
+    if (R) { R.destroy(); R = null; }
+    view = v; events = []; layout = null;
+    try { localStorage.setItem('slView', v); } catch (e) {}
+    var q = new URLSearchParams(location.search); q.set('view', v); history.replaceState(null, '', '?' + q.toString());
+    [].forEach.call(document.querySelectorAll('#viewSeg button'), function (b) { b.classList.toggle('on', b.getAttribute('data-v') === v); });
+    [].forEach.call(document.querySelectorAll('.ctl3d'), function (el) { el.hidden = v !== '3d'; });
+    showMsg(v === '3d' ? 'Loading the 3D view…' : '');
+    fetch(u('vd/layout', 'view=' + v), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (l) {
+      if (my !== loading) return;
+      var count = v === '3d' ? l.count : (l.pixels || []).length;
+      if (!count) {
+        showMsg((l.error || 'The Virtual Display has no pixels.') + ' In FPP, set up an HTTP Virtual Display output (Input/Output Setup → Channel Outputs → Other) and its layout.');
+        return;
+      }
+      if (v === '2d') {
+        layout = l; canvas.style.display = 'block';
+        canvas.style.backgroundImage = l.background ? 'url("' + u('vd/background.jpg') + '")' : 'none';
+        R = R2; showMsg(''); sizeCanvas(); return;
+      }
+      return Promise.all([import('three'), import('three/addons/controls/OrbitControls.module.js'),
+                          import('three/addons/loaders/OBJLoader.module.js'), import('three/addons/loaders/MTLLoader.module.js')])
+        .then(function (m) {
+          if (my !== loading) return;
+          canvas.style.display = 'none';
+          R = make3D(m[0], m[1].OrbitControls, m[2].OBJLoader, m[3].MTLLoader, l);
+          showMsg(''); resync();
+        });
+    }).catch(function (e) {
+      if (my !== loading) return;
+      showMsg(v === '3d' ? 'Could not start the 3D view on this device (' + (e && e.message || e) + ').' : 'Could not load the Virtual Display layout.');
+      if (v === '3d' && avail['2d']) setTimeout(function () { setView('2d'); }, 2500);
+    });
+  }
+  [].forEach.call(document.querySelectorAll('#viewSeg button'), function (b) {
+    b.onclick = function () { setView(b.getAttribute('data-v')); };
+  });
+  try { bulbEl.value = localStorage.getItem('slBulb') || bulbEl.value; } catch (e) {}
+
+  // ---------- start: show whichever views FPP has set up ----------
+  fetch(u('status'), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
+    var d = s.display || {};
+    avail = d.available || { '2d': true, '3d': false };
+    if (d['default'] === 'none' || (!avail['2d'] && !avail['3d'])) { location.replace(u('./', 'novd=1')); return; }
+    document.getElementById('viewSeg').hidden = !(avail['2d'] && avail['3d']);
+    var want = new URLSearchParams(location.search).get('view');
+    try { want = want || localStorage.getItem('slView'); } catch (e) {}
+    if (!avail[want]) want = d['default'];
+    if (!avail[want]) want = avail['2d'] ? '2d' : '3d';
+    var hl = null; try { hl = localStorage.getItem('slHouse'); } catch (e) {}
+    houseEl.value = hl !== null ? hl : 0.15;
+    setView(want);
     requestAnimationFrame(render);
-  }).catch(function () { setState('Could not load the Virtual Display layout', 'err'); });
+  }).catch(function () { setState('Could not reach the listener', 'err'); });
 })();
 </script>
 </body>

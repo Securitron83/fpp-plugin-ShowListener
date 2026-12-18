@@ -41,7 +41,12 @@ MEDIADIR = os.environ.get("MEDIADIR", "/home/fpp/media")
 CONFIG_FILE = os.path.join(MEDIADIR, "config", "plugin." + PLUGIN)
 LOGDIR = os.environ.get("LOGDIR", os.path.join(MEDIADIR, "logs"))
 PW_RUNTIME = "/run/pipewire-fpp"
-FPPD_STATUS = "http://127.0.0.1:32322/fppd/status"
+FPPD_HOST = os.environ.get("FPPD_HOST", "127.0.0.1")  # override only for testing off-box
+FPPD_STATUS = "http://%s:32322/fppd/status" % FPPD_HOST
+FPP_WWW = os.environ.get("FPP_WWW", "/opt/fpp/www")
+ASSETS_DIR = os.path.join(MEDIADIR, "virtualdisplay_assets")
+FPPD_MAX_CHANNELS = 8388608
+VIEWS = ("2d", "3d")
 
 DEFAULTS = {
     "port": "8099",
@@ -49,6 +54,7 @@ DEFAULTS = {
     "listenKey": "",
     "captureTarget": "",  # blank = FPP's default output
     "idleStopSeconds": "15",
+    "defaultView": "2d",  # 2d, 3d or none (audio only)
 }
 
 CHUNK = 4096              # bytes read from the encoder at a time
@@ -304,20 +310,155 @@ def vd_key(x, y):
     return B64[(x >> 6) & 63] + B64[x & 63] + B64[(y >> 6) & 63] + B64[y & 63]
 
 
-def vd_config():
-    """FPP's 2D HTTP Virtual Display output, from co-other.json."""
-    out = {"enabled": False, "port": 32328, "pixelSize": 1}
+def vd_outputs():
+    """FPP's HTTP Virtual Display outputs (2D and 3D), from co-other.json.
+    A view is usable only if its output exists and is enabled."""
+    out = {
+        "2d": {"configured": False, "enabled": False, "port": 32328, "pixelSize": 1},
+        "3d": {"configured": False, "enabled": False, "port": 32329, "pixelSize": None},
+    }
     try:
         with open(os.path.join(MEDIADIR, "config", "co-other.json")) as f:
             j = json.load(f)
-        for o in j.get("channelOutputs", []):
-            if o.get("type") == "HTTPVirtualDisplay":
-                out["enabled"] = bool(o.get("enabled", 1))
-                out["port"] = int(o.get("port", 32328))
-                out["pixelSize"] = int(o.get("pixelSize", 1) or 1)
     except (OSError, ValueError):
-        pass
+        return out
+    for o in j.get("channelOutputs", []) or []:
+        if not isinstance(o, dict):
+            continue
+        v = {"HTTPVirtualDisplay": "2d", "HTTPVirtualDisplay3D": "3d"}.get(o.get("type"))
+        if not v or out[v]["configured"]:
+            continue
+        try:
+            enabled = int(o.get("enabled", 1)) != 0
+        except (TypeError, ValueError):
+            enabled = bool(o.get("enabled"))
+        out[v]["configured"] = True
+        out[v]["enabled"] = enabled
+        try:
+            if v == "2d":
+                out[v]["port"] = int(o.get("port", 32328))
+            if o.get("pixelSize"):
+                out[v]["pixelSize"] = int(o["pixelSize"])
+        except (TypeError, ValueError):
+            pass
     return out
+
+
+def vd_config():
+    """FPP's 2D HTTP Virtual Display output (kept for the 2D layout code)."""
+    o = vd_outputs()["2d"]
+    return {"enabled": o["enabled"], "port": o["port"], "pixelSize": o["pixelSize"] or 1}
+
+
+def _leading_int(s):
+    """C atoi(): the leading integer of s, 0 if none."""
+    s = s.strip()
+    n = 0
+    sign = 1
+    i = 0
+    if s[:1] in "+-":
+        sign = -1 if s[0] == "-" else 1
+        i = 1
+    while i < len(s) and s[i].isdigit():
+        n = n * 10 + ord(s[i]) - 48
+        i += 1
+    return sign * n
+
+
+def map_lines():
+    """virtualdisplaymap lines without comments/blank lines, or None."""
+    try:
+        with open(os.path.join(MEDIADIR, "config", "virtualdisplaymap")) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    return [l.rstrip("\r") for l in lines if l.strip() and not l.startswith("#")]
+
+
+def vd_layout3d():
+    """The pixels in the order fppd's 3D output numbers them.
+
+    fppd (VirtualDisplayBase::InitializePixelMap) takes the first line as the
+    preview size, then every line with at least 5 fields whose channel is in
+    range and whose colour is valid, duplicates and off-screen ones included
+    for 3D, and the feed names each pixel by that position."""
+    outs = vd_outputs()
+    result = {"view": "3d", "enabled": outs["3d"]["enabled"], "pixels": [], "objects": []}
+    lines = map_lines()
+    if lines is None:
+        result["error"] = "No virtualdisplaymap. Set up the Virtual Display in FPP first."
+        return result
+    ps = outs["2d"]["pixelSize"] if outs["2d"]["configured"] else outs["3d"]["pixelSize"]
+    ps = ps or 2
+    xyz, size = [], []
+    for line in lines[1:]:
+        e = line.split(",")
+        if len(e) < 5:
+            continue
+        if len(e) >= 6:
+            z, ch, color = _leading_int(e[2]), _leading_int(e[3]), e[5]
+        else:
+            z, ch, color = 0, _leading_int(e[2]), e[4]
+        if ch < 0 or ch > FPPD_MAX_CHANNELS - 4:
+            continue
+        if color.startswith("#") and not (len(color) == 7 and all(c in "0123456789abcdefABCDEF" for c in color[1:])):
+            continue
+        xyz += [_leading_int(e[0]), _leading_int(e[1]), z]
+        size.append((_leading_int(e[6]) if len(e) >= 7 and e[6].strip() else 1) * ps)
+    result["xyz"] = xyz
+    result["size"] = size
+    result["count"] = len(size)
+    try:
+        with open(os.path.join(MEDIADIR, "config", "virtdisplay.json")) as f:
+            vj = json.load(f)
+    except (OSError, ValueError):
+        vj = {}
+    objs = []
+    for o in vj.get("view_objects", []) or []:
+        if not isinstance(o, dict) or str(o.get("Active", "1")) == "0":
+            continue
+        kind = o.get("DisplayAs")
+        if kind == "Mesh" and asset_name_ok(o.get("ObjFile", "")):
+            pass
+        elif kind != "Gridlines":
+            continue
+        keep = {k: o[k] for k in ("DisplayAs", "name", "ObjFile", "WorldPosX", "WorldPosY", "WorldPosZ",
+                                    "RotateX", "RotateY", "RotateZ", "ScaleX", "ScaleY", "ScaleZ", "Brightness",
+                                    "GridWidth", "GridHeight", "GridLineSpacing", "GridColor") if k in o}
+        objs.append(keep)
+    result["objects"] = objs
+    s2 = vj.get("2D-settings") or {}
+    result["centerAt0"] = str(s2.get("Display2DCenter0", "0")) == "1"
+    try:
+        result["previewWidth"] = float(s2.get("previewWidth") or lines[0].split(",")[0])
+    except (ValueError, IndexError):
+        result["previewWidth"] = 0
+    if not size:
+        result["error"] = "The Virtual Display map has no pixels."
+    return result
+
+
+ASSET_EXT = {".obj": "model/obj", ".mtl": "model/mtl", ".png": "image/png", ".jpg": "image/jpeg",
+             ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp", ".gif": "image/gif"}
+THREE_FILES = {"three.module.js", "three.core.js", "loaders/OBJLoader.module.js",
+               "loaders/MTLLoader.module.js", "controls/OrbitControls.module.js"}
+
+
+def asset_name_ok(name):
+    """A plain file name in the assets folder: no folders, no dot files, known type."""
+    if not isinstance(name, str) or not name or name.startswith(".") or len(name) > 200:
+        return False
+    if any(c in name for c in "/\\\x00") or ".." in name:
+        return False
+    return os.path.splitext(name)[1].lower() in ASSET_EXT
+
+
+def views_available():
+    """Which views can be shown: the output is enabled and the map exists."""
+    outs = vd_outputs()
+    lines = map_lines()
+    has_map = bool(lines and len(lines) > 1)
+    return {v: outs[v]["enabled"] and has_map for v in VIEWS}
 
 
 def vd_layout():
@@ -377,7 +518,9 @@ class VirtualDisplayRelay:
     HISTORY_BYTES = 24 << 20   # and never more than this
     IDLE_STOP = 15             # seconds after the last page leaves
 
-    def __init__(self):
+    def __init__(self, view="2d"):
+        self.view = view
+        self.prev3d = {}                   # 3D: last full frame, key -> color
         self.lock = threading.Lock()
         self.clients = set()
         self.frames = collections.deque()  # (time, payload)
@@ -434,22 +577,47 @@ class VirtualDisplayRelay:
                 self.base_time = ft
             self._broadcast("F %.3f %s" % (t, payload))
 
+    def _delta3d(self, payload):
+        """fppd's 3D feed sends every lit pixel in every frame (an empty frame
+        means all black). Turn that into the 2D feed's form: only the pixels
+        that changed, unlit ones as 000. Pages and history then work alike."""
+        cur = {}
+        if payload:
+            for grp in payload.split("|"):
+                color, _, locs = grp.partition(":")
+                if locs:
+                    cur.update(dict.fromkeys(locs.split(";"), color))
+        prev = self.prev3d
+        by_color = collections.defaultdict(list)
+        for k, c in cur.items():
+            if prev.get(k) != c:
+                by_color[c].append(k)
+        for k in prev.keys() - cur.keys():
+            by_color["000"].append(k)
+        self.prev3d = cur
+        return "|".join(c + ":" + ";".join(ks) for c, ks in by_color.items())
+
     def _run(self):
         import http.client
         while self.running:
-            port = vd_config()["port"]
+            outs = vd_outputs()[self.view]
+            port = outs["port"]
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                if not outs["enabled"]:
+                    raise OSError("the %s Virtual Display output is not enabled in FPP" % self.view.upper())
+                conn = http.client.HTTPConnection(FPPD_HOST, port, timeout=10)
                 conn.request("GET", "/")
                 resp = conn.getresponse()
                 if resp.status != 200:
                     raise OSError("fppd answered %d" % resp.status)
                 # fppd diffs a new connection against black: start from black.
+                self.prev3d = {}
                 self._reset(time.time())
                 self.connected = True
                 self.error = ""
-                log.info("connected to fppd Virtual Display feed on port %d", port)
+                log.info("connected to fppd %s Virtual Display feed on port %d", self.view.upper(), port)
                 data = []
+                got = False
                 while self.running:
                     line = resp.readline()
                     if not line:
@@ -457,20 +625,25 @@ class VirtualDisplayRelay:
                     line = line.decode("ascii", "replace").rstrip("\r\n")
                     if line.startswith("data:"):
                         data.append(line[5:].lstrip(" "))
+                        got = True
                     elif line == "":
                         payload = "".join(data)
                         data = []
+                        if self.view == "3d":
+                            if got:
+                                payload = self._delta3d(payload)
+                        got = False
                         if payload:
                             self._frame(time.time(), payload)
                 conn.close()
             except Exception as e:  # noqa: BLE001 - any failure: retry shortly
                 if self.connected or not self.error:
-                    log.warning("Virtual Display feed: %s", e)
+                    log.warning("%s Virtual Display feed: %s", self.view.upper(), e)
                 self.error = str(e) or e.__class__.__name__
                 self.connected = False
                 time.sleep(2)
         self.connected = False
-        log.info("disconnected from fppd Virtual Display feed")
+        log.info("disconnected from fppd %s Virtual Display feed", self.view.upper())
 
     def _watchdog(self):
         while True:
@@ -502,7 +675,7 @@ class VirtualDisplayRelay:
             self.last_client_left = time.monotonic()
 
     def info(self):
-        return {"connected": self.connected, "viewers": len(self.clients), "error": self.error}
+        return {"connected": self.connected, "viewers": len(self.clients), "error": self.error if self.running else ""}
 
 
 def fpp_now_playing():
@@ -562,6 +735,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/ping":
             return self._send(200, "text/plain", b"ok")
+        # FPP's own copy of the three.js library (public code, nothing of the
+        # show): no key, because module imports can't carry one.
+        if path.startswith("/three/"):
+            name = path[len("/three/"):]
+            if name not in THREE_FILES:
+                return self._send(404, "text/plain", b"not found\n")
+            return self._file(os.path.join(FPP_WWW, "js", "logic", "three", *name.split("/")),
+                              "text/javascript; charset=utf-8", 86400)
         if not self._authorized(query):
             return self._send(403, "text/plain; charset=utf-8",
                               b"Listen key required: add ?key=YOURKEY to the address.\n")
@@ -570,14 +751,32 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.path.join(HERE, "www", "player.html"), "rb") as f:
                 return self._send(200, "text/html; charset=utf-8", f.read())
         if path == "/display":
+            if display_info(self.server)["default"] == "none":
+                # No Virtual Display output set up (or audio only chosen): the player.
+                q = [("novd", "1")] + [("key", k) for k in query.get("key", [])[:1]]
+                return self._send(302, "text/plain", b"audio only\n",
+                                  {"Location": "./?" + urllib.parse.urlencode(q)})
             with open(os.path.join(HERE, "www", "display.html"), "rb") as f:
                 return self._send(200, "text/html; charset=utf-8", f.read())
         if path == "/sync":
             sid = query.get("sid", [""])[0]
             body = {"now": time.time(), "start": self.server.encoder.sync(sid)}
             return self._send(200, "application/json", json.dumps(body).encode())
+        view = query.get("view", ["2d"])[0]
+        if view not in VIEWS:
+            view = "2d"
         if path == "/vd/layout":
-            return self._send(200, "application/json", json.dumps(vd_layout()).encode())
+            lay = vd_layout3d() if view == "3d" else vd_layout()
+            lay["view"] = view
+            return self._send(200, "application/json", json.dumps(lay, separators=(",", ":")).encode())
+        if path.startswith("/vd/assets/"):
+            name = urllib.parse.unquote(path[len("/vd/assets/"):])
+            if not asset_name_ok(name):
+                return self._send(404, "text/plain", b"not found\n")
+            full = os.path.realpath(os.path.join(ASSETS_DIR, name))
+            if os.path.dirname(full) != os.path.realpath(ASSETS_DIR):
+                return self._send(404, "text/plain", b"not found\n")
+            return self._file(full, ASSET_EXT[os.path.splitext(name)[1].lower()], 300)
         if path == "/vd/background.jpg":
             try:
                 with open(os.path.join(MEDIADIR, "images", "virtualdisplaybackground.jpg"), "rb") as f:
@@ -585,14 +784,14 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return self._send(404, "text/plain", b"no background\n")
         if path == "/vd/events":
-            return self._vd_events()
+            return self._vd_events(view)
         if path == "/icon.png":
             with open(os.path.join(HERE, "icon.png"), "rb") as f:
                 return self._send(200, "image/png", f.read(), {"Cache-Control": "max-age=86400"})
         if path == "/status":
             body = dict(fpp_now_playing())
             body["stream"] = self.server.encoder.info()
-            body["display"] = self.server.vd.info()
+            body["display"] = display_info(self.server)
             return self._send(200, "application/json",
                               json.dumps(body).encode(), {"Access-Control-Allow-Origin": "*"})
         if path in ("/stream.mp3", "/stream"):
@@ -631,17 +830,39 @@ class Handler(BaseHTTPRequestHandler):
             enc.remove_client(q)
 
 
-    def _vd_events(self):
+    def _file(self, full, ctype, max_age):
+        """Send a file from disk in pieces (meshes and textures can be large)."""
+        try:
+            f = open(full, "rb")
+        except OSError:
+            return self._send(404, "text/plain", b"not found\n")
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "max-age=%d" % max_age)
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            try:
+                shutil.copyfileobj(f, self.wfile, 256 * 1024)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+
+    def _vd_events(self, view="2d"):
         """The Virtual Display frames, each stamped with server time:
              S <t> <pixels>   full picture as of t (start from black, then apply)
              F <t> <pixels>   pixels that changed at t (fppd's own format)
              R <t>            everything went black at t (fppd reconnected)"""
+        if not views_available().get(view):
+            return self._send(404, "text/plain", b"that Virtual Display view is not set up\n")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        vd = self.server.vd
+        vd = self.server.vd[view]
         q = vd.add_client()
         last = time.monotonic()
         try:
@@ -659,6 +880,28 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             vd.remove_client(q)
+
+
+def display_info(server):
+    """What the pages need to choose a view: which views FPP has set up, the
+    preferred one, and how each feed is doing."""
+    avail = views_available()
+    pref = server.cfg.get("defaultView", "2d")
+    if pref == "none" or not any(avail.values()):
+        default = "none"
+    elif avail.get(pref):
+        default = pref
+    else:
+        default = "3d" if avail["3d"] else "2d"
+    info = {"available": avail, "default": default, "preferred": pref,
+            "outputs": {v: {k: o[k] for k in ("configured", "enabled")} for v, o in vd_outputs().items()}}
+    feeds = {v: server.vd[v].info() for v in VIEWS}
+    info["feeds"] = feeds
+    # the flat fields the older pages and the FPP status page read
+    info["viewers"] = sum(f["viewers"] for f in feeds.values())
+    info["connected"] = any(f["connected"] for f in feeds.values())
+    info["error"] = next((f["error"] for f in feeds.values() if f["error"]), "")
+    return info
 
 
 def watch_config(server, mtime):
@@ -691,7 +934,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.cfg = cfg
     server.encoder = Encoder(cfg)
-    server.vd = VirtualDisplayRelay()
+    server.vd = {v: VirtualDisplayRelay(v) for v in VIEWS}
 
     def stop(*_):
         server.encoder.shutdown()

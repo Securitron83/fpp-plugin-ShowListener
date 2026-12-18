@@ -21,17 +21,31 @@ The FPP streams its own audio. This is a personal testing tool.
 | --- | --- |
 | `http://<fpp>:8099/` | Player page (phone friendly: play/stop, now playing, Jump to live) |
 | `http://<fpp>:8099/stream.mp3` | Raw stream (VLC, or any internet-radio player) |
-| `http://<fpp>:8099/display` | **FPP's 2D Virtual Display with the sound, in sync** |
+| `http://<fpp>:8099/display` | **FPP's Virtual Display (2D or 3D) with the sound, in sync** |
 | `http://<fpp>:8099/status` | JSON: now playing + listener count |
 
 If you set a **listen key**, add `?key=YOURKEY` to every URL.
 
 In FPP: **Status/Control → Show Listener** shows the service status and the
-settings (port, bitrate, listen key, capture source), plus an **Open listener**
-button. The player opens in its own tab because FPP's Content-Security-Policy
+settings (port, bitrate, listen key, lights view, capture source), which Virtual
+Display outputs are ready, plus **Open listener** and **Open 2D / 3D display**
+buttons. The player opens in its own tab because FPP's Content-Security-Policy
 won't let its UI play audio from another port.
 
 ## Virtual Display with sound (`/display`)
+
+The page shows FPP's **2D** Virtual Display, its **3D** Virtual Display, or
+both, with a **2D | 3D** switch at the top when both are set up. The plugin
+checks FPP's channel outputs (Input/Output Setup → Channel Outputs → Other):
+
+| FPP has | Listeners get |
+| --- | --- |
+| HTTP Virtual Display, enabled | 2D view |
+| HTTP Virtual Display 3D, enabled | 3D view |
+| both | the **Lights view** you chose in the settings, and a 2D/3D switch |
+| neither (missing or disabled), no `virtualdisplaymap`, or Lights view = Audio only | **audio only**: `/display` goes to the player, which says why |
+
+Each viewer's choice of 2D or 3D is remembered in their browser.
 
 The browser's audio runs 1–3 s behind the show, while FPP's Virtual Display is
 close to real time. On this page, the lights wait for the sound:
@@ -48,14 +62,26 @@ close to real time. On this page, the lights wait for the sound:
 - **Sync** slider: ±600 ms if it looks off on your device (e.g. Bluetooth
   headphones add 150–250 ms: slide the lights later). It's saved per browser.
 
-Needs FPP's **HTTP Virtual Display** output turned on (Input/Output Setup →
-Channel Outputs → Other) and its layout (`config/virtualdisplaymap`). It uses
-the same pixel layout, dot sizes and background image as FPP's own 2D Virtual
-Display. The drawing code mirrors FPP's `virtualdisplaybody.php`, so a future
-FPP change to that feed's format would need a matching change here.
+**2D** uses the same pixel layout, dot sizes and background image as FPP's own
+2D Virtual Display (it mirrors `virtualdisplaybody.php`).
+
+**3D** draws every pixel of the map as a bulb at its xLights 3D position, plus
+the house models and gridlines from `config/virtdisplay.json` (uploaded by
+xLights with the 3D map; models load from `virtualdisplay_assets`). Drag to
+turn, pinch or scroll to zoom, right-drag or two fingers to pan; **Reset view**
+goes back to the start. **Bulbs** sets the bulb size and **House** the model's
+brightness (0 hides it). The camera and sliders are remembered per browser. It
+uses FPP's own copy of three.js, so viewers need no internet access. fppd's 3D
+feed sends every lit pixel in every frame; the service turns that into
+changes only, so the 3D view needs about the same bandwidth as 2D.
+
+Both follow fppd's feed formats (`HTTPVirtualDisplay.cpp`,
+`HTTPVirtualDisplay3D.cpp`, FPP 10.6), so a future FPP change to them would need
+a matching change here.
 
 **Load:** while someone has `/display` open, the service relays and stores the
-light frames. In a worst-case test (20,000 pixels all changing every frame at
+light frames (one feed per view in use). Turning 3D frames into changes takes
+about 4 ms per frame on an x86 core for 16,500 pixels. In a worst-case test (20,000 pixels all changing every frame at
 40 fps) that took about 6% of one x86 core, so expect up to ~25–35% of one Pi 4
 core in that extreme, and far less for a normal show. Nothing runs while nobody
 is watching. Opening FPP's own Virtual Display page at the same time makes fppd
