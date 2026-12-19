@@ -74,7 +74,7 @@
     <button class="btn" id="nudgeReset">0 ms</button>
     <span class="ctl3d" hidden>Bulbs</span><input class="ctl3d" hidden type="range" id="bulb" min="0.5" max="5" step="0.1" value="1.5" title="Bulb size">
     <button class="btn ctl3d" hidden id="camReset" title="Back to the starting view">Reset view</button>
-    <span class="ctl3d" hidden>House</span><input class="ctl3d" hidden type="range" id="houseLight" min="0" max="1" step="0.01" value="0.15" title="House model brightness (0 hides it)">
+    <span class="ctl3d" hidden>House</span><input class="ctl3d" hidden type="range" id="houseLight" min="0" max="3" step="0.05" value="0.2" title="Light on the house model, as FPP's ambientLight (0 hides it)">
     <span class="ctl3d" hidden></span>
   </div>
   <div class="foot" id="foot"></div>
@@ -322,10 +322,14 @@
     var renderer = new T.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     renderer.outputColorSpace = T.SRGBColorSpace;
+    renderer.toneMapping = T.ACESFilmicToneMapping;  // as FPP's own 3D page (bulbs opt out)
     three.innerHTML = ''; three.appendChild(renderer.domElement); three.style.display = 'block';
     var scene = new T.Scene(); scene.background = new T.Color(0x05070d);
-    var amb = new T.AmbientLight(0xffffff, 1), hemi = new T.HemisphereLight(0xbfd4ff, 0x202020, 1), sun = new T.DirectionalLight(0xffffff, 1);
-    sun.position.set(0.4, 1, 0.8); scene.add(amb, hemi, sun);
+    // FPP's 3D page's lights; the House slider scales them all, like its ambientLight.
+    var amb = new T.AmbientLight(0x404040, 1), hemi = new T.HemisphereLight(0xffffff, 0x444444, 1);
+    var sun = new T.DirectionalLight(0xffffff, 1), sun2 = new T.DirectionalLight(0xffffff, 1);
+    hemi.position.set(0, 1, 0); sun.position.set(1, 1, 1); sun2.position.set(-1, -1, -1);
+    scene.add(amb, hemi, sun, sun2);
 
     // Bulbs: one instanced sphere per pixel, in the map's own (xLights world) coordinates.
     var geo = new T.SphereGeometry(1, 10, 8), mat = new T.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
@@ -365,12 +369,14 @@
     if (saved && saved.p && saved.t) { camera.position.fromArray(saved.p); controls.target.fromArray(saved.t); controls.update(); } else home();
     controls.addEventListener('end', function () { try { localStorage.setItem('slCam3d', JSON.stringify({ p: camera.position.toArray(), t: controls.target.toArray() })); } catch (e) {} });
 
-    // House and grid from FPP's virtdisplay.json, lit to the House slider.
-    var props = [];
+    // House from FPP's virtdisplay.json, lit to the House slider. The grid is
+    // off unless the page is opened with showGrid=true (as on FPP's page).
+    var props = [], showGrid = new URLSearchParams(location.search).get('showGrid') === 'true';
     function houseLight() {
       var k = parseFloat(houseEl.value);
-      amb.intensity = 0.25 + 2.2 * k; hemi.intensity = 1.6 * k; sun.intensity = 1.8 * k;
-      props.forEach(function (o) { o.visible = k > 0.001; });
+      amb.intensity = Math.PI * 0.5 * k; hemi.intensity = Math.PI * 0.4 * k;
+      sun.intensity = sun2.intensity = Math.PI * 0.3 * k;
+      props.forEach(function (o) { o.visible = o.userData.grid ? showGrid : k > 0.001; });
     }
     var mgr = new T.LoadingManager();
     mgr.setURLModifier(function (url) {
@@ -388,7 +394,7 @@
         var w = Math.max(+c.GridWidth || 1000, +c.GridHeight || 1000), col = new T.Color(c.GridColor || '#004a00').multiplyScalar(0.6);
         var g = new T.GridHelper(w, Math.max(1, Math.round(w / (+c.GridLineSpacing || 50))), col, col);
         g.position.set(+c.WorldPosX || 0, +c.WorldPosY || 0, +c.WorldPosZ || 0);
-        addObj(g);
+        g.userData.grid = true; addObj(g);
       } else if (c.DisplayAs === 'Mesh' && c.ObjFile) {
         var obj = c.ObjFile, mtl = obj.replace(/\.obj$/i, '.mtl');
         var loadObj = function (materials) {
@@ -412,7 +418,7 @@
 
     var dirty = true;
     bulbEl.oninput = function () { placeBulbs(); try { localStorage.setItem('slBulb', bulbEl.value); } catch (e) {} };
-    houseEl.oninput = function () { houseLight(); try { localStorage.setItem('slHouse', houseEl.value); } catch (e) {} };
+    houseEl.oninput = function () { houseLight(); try { localStorage.setItem('slAmbient', houseEl.value); } catch (e) {} };
     document.getElementById('camReset').onclick = function () { home(); try { localStorage.removeItem('slCam3d'); } catch (e) {} };
     return {
       clear: function () { for (var i = 0; i < n * 3; i++) colors[i] = dark; dirty = true; },
@@ -496,8 +502,11 @@
     try { want = want || localStorage.getItem('slView'); } catch (e) {}
     if (!avail[want]) want = d['default'];
     if (!avail[want]) want = avail['2d'] ? '2d' : '3d';
-    var hl = null; try { hl = localStorage.getItem('slHouse'); } catch (e) {}
-    houseEl.value = hl !== null ? hl : 0.15;
+    // House light: ?ambientLight= (FPP's 3D page parameter), else this
+    // viewer's last setting, else 0.2 (house dimmed so the lights stand out).
+    var hl = new URLSearchParams(location.search).get('ambientLight');
+    if (hl === null || isNaN(parseFloat(hl))) { hl = null; try { hl = localStorage.getItem('slAmbient'); } catch (e) {} }
+    houseEl.value = hl !== null ? Math.max(0, Math.min(3, parseFloat(hl))) : 0.2;
     setView(want);
     requestAnimationFrame(render);
   }).catch(function () { setState('Could not reach the listener', 'err'); });

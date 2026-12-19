@@ -66,11 +66,14 @@ close to real time. On this page, the lights wait for the sound:
 2D Virtual Display (it mirrors `virtualdisplaybody.php`).
 
 **3D** draws every pixel of the map as a bulb at its xLights 3D position, plus
-the house models and gridlines from `config/virtdisplay.json` (uploaded by
-xLights with the 3D map; models load from `virtualdisplay_assets`). Drag to
-turn, pinch or scroll to zoom, right-drag or two fingers to pan; **Reset view**
-goes back to the start. **Bulbs** sets the bulb size and **House** the model's
-brightness (0 hides it). The camera and sliders are remembered per browser. It
+the house models from `config/virtdisplay.json` (uploaded by xLights with the
+3D map; models load from `virtualdisplay_assets`). Drag to turn, pinch or
+scroll to zoom, right-drag or two fingers to pan; **Reset view** goes back to
+the start. **Bulbs** sets the bulb size. **House** is the light on the house
+model, on the same scale as FPP's 3D page's `ambientLight` (default 0.2, dim so
+the lights stand out; 0 hides it). Add `ambientLight=0.5` to the URL to choose
+it in a link, and `showGrid=true` to show the xLights gridlines (off by
+default). The camera and sliders are remembered per browser. It
 uses FPP's own copy of three.js, so viewers need no internet access. fppd's 3D
 feed sends every lit pixel in every frame; the service turns that into
 changes only, so the 3D view needs about the same bandwidth as 2D.
