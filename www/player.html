@@ -40,6 +40,15 @@
          border-radius:999px; padding:8px 16px; font-size:.85rem; cursor:pointer; }
   .foot { margin-top:20px; font-size:.75rem; color:var(--dim); }
   .foot a { color:var(--dim); }
+  .watch { margin:20px 0 4px; }
+  .watch[hidden] { display:none; }
+  .watch .wl { font-size:1.05rem; font-weight:600; }
+  .wbtns { display:flex; gap:10px; margin-top:10px; }
+  .wbtn { flex:1; display:block; padding:14px 8px; border-radius:14px; text-decoration:none; color:#fff;
+          font-size:1.25rem; font-weight:700; border:1px solid rgba(255,255,255,.2);
+          background:linear-gradient(135deg,rgba(0,229,255,.28),rgba(124,77,255,.4)); }
+  .wbtn:active { transform:scale(.97); }
+  .wbtn small { display:block; font-size:.8rem; font-weight:400; opacity:.85; margin-top:3px; }
 </style>
 </head>
 <body>
@@ -58,6 +67,11 @@
     <div class="lbl">Now playing</div>
     <div class="title" id="title">&mdash;</div>
     <div class="meta" id="meta"></div>
+  </div>
+
+  <div class="watch" id="watch" hidden>
+    <div class="wl">Watch the lights with the music</div>
+    <div class="wbtns" id="wbtns"></div>
   </div>
 
   <div class="row">
@@ -147,6 +161,19 @@
     navigator.mediaSession.setActionHandler('stop', stop);
   }
 
+  // Big buttons to the light views, shown only for the views FPP has set up.
+  var watchShown = null, WATCH = { '2d': ['2D', 'Flat view of the lights'], '3d': ['3D', 'Spin around the house'] };
+  function showWatch(views) {
+    var k = views.join(',');
+    if (k === watchShown) return;
+    watchShown = k;
+    document.getElementById('watch').hidden = !views.length;
+    document.getElementById('wbtns').innerHTML = views.map(function (v) {
+      return '<a class="wbtn" href="display' + esc(q + (q ? '&' : '?') + 'view=' + v) + '">' + WATCH[v][0] +
+             '<small>' + WATCH[v][1] + '</small></a>';
+    }).join('');
+  }
+
   function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : s; return d.innerHTML; }
   function poll() {
     fetch('status' + q, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
@@ -169,16 +196,10 @@
         }
       }
       var st = s.stream || {}, d = s.display || {}, av = d.available || {};
-      var watch = '';
-      if (d['default'] !== 'none' && (av['2d'] || av['3d'])) {
-        var views = ['2d', '3d'].filter(function (v) { return av[v]; });
-        watch = ' · watch the lights with sound: ' + views.map(function (v) {
-          return '<a href="display' + esc(q + (q ? '&' : '?') + 'view=' + v) + '">' + v.toUpperCase() + '</a>';
-        }).join(' / ');
-      }
+      showWatch(d['default'] !== 'none' ? ['2d', '3d'].filter(function (v) { return av[v]; }) : []);
       document.getElementById('foot').innerHTML = esc(st.bitrate + ' kbps MP3') +
         (st.listeners ? ' · ' + esc(st.listeners) + ' listening' : '') +
-        ' · <a href="stream.mp3' + esc(q) + '">direct stream link</a>' + watch;
+        ' · <a href="stream.mp3' + esc(q) + '">direct stream link</a>';
     }).catch(function () {});
   }
   poll();

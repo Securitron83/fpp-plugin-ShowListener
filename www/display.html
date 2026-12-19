@@ -14,18 +14,20 @@
   html, body { margin:0; min-height:100%; }
   body { font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text);
          background:radial-gradient(circle at 50% 0%, var(--bg1), var(--bg2) 70%); background-attachment:fixed; }
-  header { display:flex; align-items:center; gap:10px; padding:10px 14px; }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:10px 14px; }
+  @media (max-width:480px) { .seg span { display:none; } .seg button { padding:9px 16px; } }
   header img { width:34px; height:34px; border-radius:8px; }
   header .t { font-weight:600; }
   header .h { color:var(--dim); font-size:.8rem; }
-  header a { color:var(--dim); font-size:.8rem; }
+  header a { color:var(--text); font-size:.95rem; }
   header #audioOnly { margin-left:10px; }
   header .seg[hidden] + #audioOnly { margin-left:auto; }
   #stage { display:flex; justify-content:center; padding:0 8px; }
   #three { display:none; position:relative; border-radius:6px; overflow:hidden; background:#05070d; touch-action:none; }
   #three canvas { display:block; }
-  .seg { display:inline-flex; border:1px solid rgba(255,255,255,.18); border-radius:999px; overflow:hidden; margin-left:auto; }
-  .seg button { background:none; color:var(--dim); border:none; padding:5px 12px; font-size:.8rem; cursor:pointer; }
+  .seg { display:inline-flex; align-items:center; border:1px solid rgba(255,255,255,.25); border-radius:999px; overflow:hidden; margin-left:auto; }
+  .seg span { color:var(--dim); font-size:.9rem; padding:0 4px 0 14px; }
+  .seg button { background:none; color:var(--text); border:none; padding:9px 18px; font-size:1.05rem; font-weight:700; cursor:pointer; }
   .seg button.on { background:linear-gradient(135deg,var(--cyan),var(--purple)); color:#fff; }
   .seg[hidden] { display:none; }
   .ctl3d[hidden] { display:none !important; }
@@ -42,8 +44,13 @@
   .now .meta, .state { font-size:.85rem; color:var(--dim); }
   .state.live { color:var(--cyan); }
   .state.err { color:var(--pink); }
-  .sliders { grid-column:1 / -1; display:grid; grid-template-columns:auto 1fr auto; gap:8px 10px; align-items:center;
-             font-size:.85rem; color:var(--dim); }
+  .sliders { grid-column:1 / -1; display:flex; flex-direction:column; gap:10px; font-size:.95rem; }
+  .srow { display:grid; grid-template-columns:190px 1fr; gap:4px 12px; align-items:center; }
+  .srow .sc { display:flex; gap:10px; align-items:center; }
+  .srow .btn { flex:none; white-space:nowrap; min-width:72px; }
+  .srow .help { grid-column:2; font-size:.8rem; color:var(--dim); }
+  @media (max-width:560px) { .srow { grid-template-columns:1fr; } .srow .help { grid-column:1; } }
+  .hint { grid-column:1 / -1; font-size:.9rem; color:var(--dim); }
   input[type=range] { width:100%; accent-color:var(--purple); }
   .btn { background:rgba(255,255,255,.08); color:var(--text); border:1px solid rgba(255,255,255,.14);
          border-radius:999px; padding:5px 12px; font-size:.8rem; cursor:pointer; }
@@ -54,7 +61,7 @@
 <header>
   <img src="icon.png" alt="">
   <div><div class="t">Show Listener</div><div class="h" id="host"></div></div>
-  <div class="seg" id="viewSeg" hidden><button data-v="2d">2D</button><button data-v="3d">3D</button></div>
+  <div class="seg" id="viewSeg" hidden><span>View</span><button data-v="2d" title="Flat view of the lights">2D</button><button data-v="3d" title="Spin around the house">3D</button></div>
   <a id="audioOnly" href="./">Audio only</a>
 </header>
 
@@ -68,14 +75,18 @@
   </button>
   <div class="now"><span class="title" id="title">&mdash;</span> <span class="meta" id="meta"></span></div>
   <div class="state" id="state">Lights are live. Tap play to hear the show; the lights will wait for the sound.</div>
+  <div class="hint ctl3d" hidden>Drag to spin the house · pinch or scroll to zoom · two fingers to move</div>
   <div class="sliders">
-    <span>Volume</span><input type="range" id="vol" min="0" max="1" step="0.01" value="1"><span></span>
-    <span>Sync</span><input type="range" id="nudge" min="-0.6" max="0.6" step="0.01" value="0" title="Move the lights earlier or later than the sound">
-    <button class="btn" id="nudgeReset">0 ms</button>
-    <span class="ctl3d" hidden>Bulbs</span><input class="ctl3d" hidden type="range" id="bulb" min="0.5" max="5" step="0.1" value="1.5" title="Bulb size">
-    <button class="btn ctl3d" hidden id="camReset" title="Back to the starting view">Reset view</button>
-    <span class="ctl3d" hidden>House</span><input class="ctl3d" hidden type="range" id="houseLight" min="0" max="3" step="0.05" value="0.2" title="Light on the house model, as FPP's ambientLight (0 hides it)">
-    <span class="ctl3d" hidden></span>
+    <div class="srow"><span>Volume</span><div class="sc"><input type="range" id="vol" min="0" max="1" step="0.01" value="1"></div></div>
+    <div class="srow"><span>Audio Sync Adjustment</span>
+      <div class="sc"><input type="range" id="nudge" min="-2.6" max="2.6" step="0.01" value="0" title="Move the lights earlier or later than the sound">
+        <button class="btn" id="nudgeReset" title="Back to 0">0 ms</button></div>
+      <div class="help">Lights ahead of the music? Slide right. Behind it? Slide left.</div></div>
+    <div class="srow ctl3d" hidden><span>Pixel size</span>
+      <div class="sc"><input type="range" id="bulb" min="0.5" max="5" step="0.1" value="1.5" title="Pixel size">
+        <button class="btn" id="camReset" title="Back to the starting view">Reset view</button></div></div>
+    <div class="srow ctl3d" hidden><span>House Ambient Light</span>
+      <div class="sc"><input type="range" id="houseLight" min="0" max="3" step="0.05" value="0.2" title="Light on the house model, as FPP's ambientLight (0 hides it)"></div></div>
   </div>
   <div class="foot" id="foot"></div>
 </div>

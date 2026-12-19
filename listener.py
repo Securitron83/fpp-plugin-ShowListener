@@ -617,7 +617,7 @@ class VirtualDisplayRelay:
     every frame since, so it can draw the show as far back as it needs to line
     up with the (delayed) audio."""
 
-    HISTORY = 8.0              # seconds of frames kept for late joiners and delay
+    HISTORY = 11.0             # seconds of frames kept for late joiners, delay (up to 7.5 s) and Sync (2.6 s)
     HISTORY_BYTES = 24 << 20   # and never more than this
     IDLE_STOP = 15             # seconds after the last page leaves
 

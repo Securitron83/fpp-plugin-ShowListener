@@ -19,7 +19,7 @@ The FPP streams its own audio. This is a personal testing tool.
 
 | URL | What |
 | --- | --- |
-| `http://<fpp>:8099/` | Player page (phone friendly: play/stop, now playing, Jump to live) |
+| `http://<fpp>:8099/` | Player page (phone friendly: play/stop, now playing, Jump to live, and big **2D** / **3D** buttons to watch the lights) |
 | `http://<fpp>:8099/stream.mp3` | Raw stream (VLC, or any internet-radio player) |
 | `http://<fpp>:8099/display` | **FPP's Virtual Display (2D or 3D) with the sound, in sync** |
 | `http://<fpp>:8099/status` | JSON: now playing + listener count |
@@ -35,7 +35,7 @@ won't let its UI play audio from another port.
 ## Virtual Display with sound (`/display`)
 
 The page shows FPP's **2D** Virtual Display, its **3D** Virtual Display, or
-both, with a **2D | 3D** switch at the top when both are set up. The plugin
+both, with a large **View 2D | 3D** switch at the top when both are set up. The plugin
 checks FPP's channel outputs (Input/Output Setup → Channel Outputs → Other):
 
 | FPP has | Listeners get |
@@ -59,18 +59,20 @@ close to real time. On this page, the lights wait for the sound:
   light frames from that same moment.
 - When you're not listening, the lights are live. Press play, and they wait for
   the sound to catch up.
-- **Sync** slider: ±600 ms if it looks off on your device (e.g. Bluetooth
-  headphones add 150–250 ms: slide the lights later). It's saved per browser.
+- **Audio Sync Adjustment** slider: ±2.6 s if it looks off on your device
+  (lights ahead of the music: slide right; behind it: slide left. Bluetooth
+  headphones add 150–250 ms). It's saved per browser. The service keeps 11 s
+  of light frames so the lights can be held back that far.
 
 **2D** uses the same pixel layout, dot sizes and background image as FPP's own
 2D Virtual Display (it mirrors `virtualdisplaybody.php`).
 
 **3D** draws every pixel of the map as a bulb at its xLights 3D position, plus
 the house models from `config/virtdisplay.json` (uploaded by xLights with the
-3D map; models load from `virtualdisplay_assets`). Drag to turn, pinch or
-scroll to zoom, right-drag or two fingers to pan; **Reset view** goes back to
-the start. **Bulbs** sets the bulb size. **House** is the light on the house
-model, on the same scale as FPP's 3D page's `ambientLight` (default 0.2, dim so
+3D map; models load from `virtualdisplay_assets`). Drag to spin, pinch or
+scroll to zoom, right-drag or two fingers to move (the page says so under the
+view); **Reset view** goes back to the start. **Pixel size** sets the bulb
+size. **House Ambient Light** is the light on the house model, on the same scale as FPP's 3D page's `ambientLight` (default 0.2, dim so
 the lights stand out; 0 hides it). Add `ambientLight=0.5` to the URL to choose
 it in a link, and `showGrid=true` to show the xLights gridlines (off by
 default). The camera and sliders are remembered per browser. It
