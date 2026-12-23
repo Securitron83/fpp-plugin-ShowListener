@@ -65,7 +65,10 @@ STALL_SECONDS = 10        # no encoder output this long -> restart the encoder
 STALL_BACKOFF_MAX = 300   # ...waiting longer each time it doesn't help, up to this
 FILL_AFTER = 0.6          # no encoder output this long -> send listeners silence
 FILL_BEHIND = 0.4         # ...or the stream this many seconds behind real time
-MP3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+FORMAT_WAIT = 5           # until the encoder has shown its MP3 format, wait this long before silence
+MP3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)  # MPEG-1
+MP3_BITRATES_LSF = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)  # MPEG-2, 2.5
+MP3_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
 ENCODER_LATENCY = 0.05    # rough capture -> encoder-output delay, seconds
 CLOCK_WINDOW = 15         # seconds of samples used to map stream bytes to wall time
 
@@ -108,20 +111,19 @@ def int_setting(cfg, key, lo, hi):
         return int(DEFAULTS[key])
 
 
-def mp3_frame_start(buf):
-    """Offset of the first MPEG-1 Layer III frame header in buf, or -1.
-    Sending a new listener data that starts on a frame boundary keeps strict
-    decoders (iOS, VLC) from losing sync on the first chunk."""
-    i = 0
-    n = len(buf)
-    while True:
-        i = buf.find(b"\xff", i)
-        if i < 0 or i + 4 > n:
-            return -1
-        b1, b2 = buf[i + 1], buf[i + 2]
-        if (b1 & 0xFE) == 0xFA and (b2 >> 4) not in (0, 15) and ((b2 >> 2) & 3) != 3:
-            return i
-        i += 1
+def mp3_header(buf, i=0):
+    """(bitrate in kbps, sample rate, samples per frame, frame bytes) of the
+    Layer III frame header at buf[i], or None if there isn't one."""
+    if i + 4 > len(buf) or buf[i] != 0xFF or (buf[i + 1] & 0xE6) != 0xE2:
+        return None
+    version = (buf[i + 1] >> 3) & 3  # 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
+    b2 = buf[i + 2]
+    if version == 1 or b2 >> 4 in (0, 15) or (b2 >> 2) & 3 == 3:
+        return None
+    kbps = (MP3_BITRATES if version == 3 else MP3_BITRATES_LSF)[b2 >> 4]
+    rate = MP3_RATES[version][(b2 >> 2) & 3]
+    samples = 1152 if version == 3 else 576
+    return kbps, rate, samples, samples * 125 * kbps // rate + ((b2 >> 1) & 1)
 
 
 def pw_env():
@@ -138,17 +140,18 @@ class Encoder:
 
     def __init__(self, cfg):
         self.bitrate = int_setting(cfg, "bitrate", 32, 320)
-        self.byterate = self.bitrate * 1000 / 8.0  # CBR at 48 kHz: frames are exact
-        # MPEG-1 Layer III at 48 kHz: every frame is exactly 3 bytes per kbps
-        # (1152 samples, never padded), so the stream can be cut into frames
-        # and silence spliced in without a decoder noticing.
-        self.frame = 3 * self.bitrate
+        self.byterate = self.bitrate * 1000 / 8.0  # CBR: exact at any sample rate
+        # The stream is cut into whole MP3 frames so silence can be spliced in
+        # without a decoder noticing. LAME picks the sample rate (it lowers it
+        # at low bitrates), so frame sizes come from the encoder's own headers.
         self.pos = 0                                # bytes sent to listeners (all encoder runs)
         self.clock = collections.deque()            # (time, estimated capture time of byte 0)
         self.anchor = 0.0                           # monotonic time at which byte 0 was due
         self.pending = bytearray()                  # partial frame from the encoder
         self.aligned = False                        # pending starts on a frame header
-        self.header = self._default_header()        # copied from the encoder once it talks
+        self.header = self._default_header()        # for silence; from the encoder once it talks
+        self.format = None                          # (sample rate, samples) seen from the encoder
+        self.pad = 0.0                              # silence: fraction of a byte still owed
         self.filled = False                         # silence sent since the last real audio
         self.last_real = 0.0
         self.stall_wait = STALL_SECONDS
@@ -159,7 +162,8 @@ class Encoder:
         self.lock = threading.Lock()
         self.clients = set()
         self.proc = None
-        self.burst = bytearray()
+        self.burst = collections.deque()            # the latest whole frames
+        self.burst_bytes = 0
         self.last_data = 0.0
         self.last_client_left = 0.0
         self.last_start = 0.0
@@ -168,15 +172,57 @@ class Encoder:
         threading.Thread(target=self._filler, daemon=True).start()
 
     def _default_header(self):
-        """Frame header LAME uses at this bitrate (48 kHz joint stereo, no CRC)."""
+        """A guess for before the encoder has produced anything: 48 kHz joint
+        stereo, no CRC (what LAME uses at 128 kbps)."""
         if self.bitrate not in MP3_BITRATES:
             return None
         return bytes((0xFF, 0xFB, (MP3_BITRATES.index(self.bitrate) << 4) | 0x04, 0x44))
 
-    def _emit(self, data, real):
+    def _silence(self, budget):
+        """As many silent frames as fit in budget bytes, like the encoder's own."""
+        kbps, rate, samples, size = mp3_header(self.header)
+        exact = samples * 125.0 * kbps / rate
+        frames = []
+        while budget >= exact:
+            # At 44.1 kHz a frame isn't a whole number of bytes: pad some by
+            # one, as an encoder does, so silence lasts as long as its bytes say.
+            self.pad += exact - size
+            extra = self.pad >= 1
+            self.pad -= extra
+            h = bytearray(self.header)
+            h[2] |= extra << 1
+            frames.append(bytes(h) + bytes(size + extra - 4))
+            budget -= exact
+        return frames
+
+    def _set_format(self, buf):
+        """Take the stream's format from a real frame (lock held)."""
+        _, rate, samples, _ = mp3_header(buf)
+        old = mp3_header(self.header)[1:3] if self.header else None
+        h = bytearray(buf[:4])
+        h[1] |= 1      # silence carries no CRC
+        h[2] &= ~2     # and pads only when it has to
+        self.header = bytes(h)
+        self.format = (rate, samples)
+        self.pad = 0.0
+        if old != self.format:
+            log.info("encoder output is %d kbps at %d Hz", self.bitrate, rate)
+            if self.burst:
+                # Silence already went out in another format. Players choke on
+                # a change mid-stream, so have them reconnect for a clean one.
+                self.burst.clear()
+                self.burst_bytes = 0
+                for q in list(self.clients):
+                    q.dead = True
+                self.clients.clear()
+                self.last_client_left = time.monotonic()  # they'll be right back: keep encoding
+
+    def _emit(self, frames, real):
         """Send whole frames to every listener. Call with the lock held."""
         now = time.monotonic()
-        self.burst += data
+        data = b"".join(frames)
+        self.burst.extend(frames)
+        self.burst_bytes += len(data)
         self.pos += len(data)
         if real:
             self.last_data = self.last_real = now
@@ -197,9 +243,8 @@ class Encoder:
         # (a backlog after a stall) moves the reference forward, so silence
         # is never added on top of it.
         self.anchor = min(self.anchor, now - self.pos / self.byterate)
-        keep = BURST_BYTES - BURST_BYTES % self.frame
-        if len(self.burst) > keep:
-            del self.burst[:len(self.burst) - keep]
+        while self.burst_bytes > BURST_BYTES:
+            self.burst_bytes -= len(self.burst.popleft())
         for q in list(self.clients):
             try:
                 q.put_nowait(data)
@@ -220,6 +265,8 @@ class Encoder:
                     continue
                 now = time.monotonic()
                 due = (now - self.anchor) * self.byterate - self.pos
+                if self.format is None and now - self.last_start < FORMAT_WAIT:
+                    continue  # the first real frame says what silence must look like
                 if now - max(self.last_real, self.last_start) < FILL_AFTER:
                     # Audio is arriving: step in only if it's falling behind,
                     # and leave it a little slack (capture and system clocks
@@ -227,12 +274,10 @@ class Encoder:
                     if due < FILL_BEHIND * self.byterate:
                         continue
                     due -= 0.1 * self.byterate
-                n = min(int(due // self.frame), int(2 * self.byterate) // self.frame)
-                if n <= 0:
-                    continue
-                silent = self.header + bytes(self.frame - 4)
-                self.filled = True
-                self._emit(silent * n, False)
+                frames = self._silence(min(due, 2 * self.byterate))
+                if frames:
+                    self.filled = True
+                    self._emit(frames, False)
 
     def pipeline(self):
         props = "props,stream.capture.sink=true,node.name=showlistener_capture,node.description=Show_Listener"
@@ -300,27 +345,32 @@ class Encoder:
     def _take_frames(self):
         """Whole frames from the start of pending (lock held). Anything that
         doesn't line up with a frame header is skipped until one does."""
-        buf, f, out = self.pending, self.frame, bytearray()
-        while True:
-            if not self.aligned or (len(buf) >= 2 and (buf[0] != 0xFF or (buf[1] & 0xFE) != 0xFA)):
-                start = mp3_frame_start(buf)
-                if start < 0:
-                    del buf[:max(0, len(buf) - 3)]  # a header may straddle the next read
-                    self.aligned = False
+        buf, out, i = self.pending, [], 0
+        while len(buf) - i >= 4:
+            h = mp3_header(buf, i)
+            ok = h is not None and h[0] == self.bitrate
+            if ok and self.aligned:
+                ok = h[1:3] == self.format
+            elif ok:
+                # Audio data can look like a header: believe it only if
+                # another one of the same kind follows right after the frame.
+                if len(buf) - i < h[3] + 4:
                     break
-                del buf[:start]
-                self.aligned = True
-                if self.bitrate in MP3_BITRATES and buf[2] >> 4 != MP3_BITRATES.index(self.bitrate):
-                    del buf[:1]  # not one of ours (false sync inside audio data)
-                    self.aligned = False
-                    continue
-            if len(buf) < f:
+                nxt = mp3_header(buf, i + h[3])
+                ok = nxt is not None and nxt[:3] == h[:3]
+                if ok:
+                    self._set_format(buf[i:i + 4])
+                    self.aligned = True
+            if not ok:
+                self.aligned = False
+                i += 1
+                continue
+            if len(buf) - i < h[3]:
                 break
-            if self.header is None or self.header[:3] != bytes(buf[:3]):
-                self.header = bytes(buf[:4])  # silence will match the real stream
-            out += buf[:f]
-            del buf[:f]
-        return bytes(out)
+            out.append(bytes(buf[i:i + h[3]]))
+            i += h[3]
+        del buf[:i]
+        return out
 
     def _watchdog(self):
         while True:
@@ -356,10 +406,8 @@ class Encoder:
                 self._start()
             first = self.pos
             if self.burst:
-                start = mp3_frame_start(self.burst)
-                if start >= 0:
-                    q.put_nowait(bytes(self.burst[start:]))
-                    first = self.pos - (len(self.burst) - start)
+                q.put_nowait(b"".join(self.burst))
+                first = self.pos - self.burst_bytes
             self.clients.add(q)
             if sid:
                 q.sid = sid
